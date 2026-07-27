@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Laptop: screen + base -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M22,28 L70,28 L70,62 L22,62 Z M14,62 L78,62 L84,70 L8,70 Z" />
+
+    <!-- Phone, overlapping bottom-right of the laptop -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M66,44 L92,44 L92,88 L66,88 Z" />
+
+    <!-- Phone screen cut-out to read as a device, not a solid block -->
+    <path
+        android:fillColor="#0B0F14"
+        android:pathData="M69,49 L89,49 L89,79 L69,79 Z" />
+
+</vector>

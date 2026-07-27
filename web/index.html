@@ -1,0 +1,1973 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0a0c10" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta
+      name="apple-mobile-web-app-status-bar-style"
+      content="black-translucent"
+    />
+    <meta name="apple-mobile-web-app-title" content="Remote" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" />
+    <title>Remote Desktop</title>
+    <style>
+      /* ---------- reset & page lock (no pull-to-refresh / no page scroll / no pinch zoom) ---------- */
+      * {
+        box-sizing: border-box;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .hidden {
+        display: none !important;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        position: fixed;
+        inset: 0;
+        overflow: hidden;
+        overscroll-behavior: none;
+        background: #0a0c10;
+        color: #e8edf5;
+        font-family:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica,
+          Arial, sans-serif;
+        touch-action: none;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+      }
+      button {
+        font-family: inherit;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+        touch-action: manipulation;
+      }
+
+      #app {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        height: 100dvh;
+        width: 100vw;
+        padding-top: env(safe-area-inset-top);
+        padding-left: env(safe-area-inset-left);
+        padding-right: env(safe-area-inset-right);
+        padding-bottom: env(safe-area-inset-bottom);
+      }
+
+      /* ---------- top status bar ---------- */
+      #topbar {
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 6px 10px;
+        background: #12151c;
+        border-bottom: 1px solid #1f2430;
+      }
+      .dot {
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+        background: #666;
+        flex: 0 0 auto;
+        box-shadow: 0 0 6px rgba(0, 0, 0, 0.6);
+        transition: background-color 0.15s ease;
+      }
+      .dot.green {
+        background: #34d058;
+        box-shadow: 0 0 8px #34d05888;
+      }
+      .dot.amber {
+        background: #f0a020;
+        box-shadow: 0 0 8px #f0a02088;
+      }
+      .dot.red {
+        background: #ff4d4f;
+        box-shadow: 0 0 8px #ff4d4f88;
+      }
+      #fpsLabel {
+        font-size: 12px;
+        color: #8993a6;
+        min-width: 52px;
+      }
+      #topbar .spacer {
+        flex: 1;
+      }
+      .iconbtn {
+        background: #1b2029;
+        color: #e8edf5;
+        border: 1px solid #2a3140;
+        border-radius: 10px;
+        width: 38px;
+        height: 34px;
+        font-size: 17px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .iconbtn:active,
+      .iconbtn[aria-pressed="true"] {
+        background: #2a3346;
+        border-color: #4da3ff;
+      }
+      #ccToggle {
+        width: auto;
+        padding: 0 10px;
+        font-size: 13px;
+        font-weight: 600;
+        gap: 4px;
+        letter-spacing: 0.2px;
+      }
+      #zoomResetBtn {
+        width: auto;
+        padding: 0 9px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+
+      /* ---------- immersive mode (hide chrome, stream fills viewport) ---------- */
+      #immersiveRestore {
+        position: fixed;
+        top: calc(env(safe-area-inset-top) + 8px);
+        right: calc(env(safe-area-inset-right) + 8px);
+        z-index: 45; /* above canvas/chrome, below the #settings overlay (50) */
+        width: 38px;
+        height: 38px;
+        border-radius: 50%;
+        background: rgba(18, 21, 28, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        color: #e8edf5;
+        font-size: 16px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        backdrop-filter: blur(4px);
+        -webkit-backdrop-filter: blur(4px);
+        pointer-events: auto;
+      }
+      #immersiveRestore:active {
+        background: rgba(77, 163, 255, 0.35);
+      }
+
+      /* ---------- stream stage ---------- */
+      #stage {
+        flex: 1 1 auto;
+        min-height: 0;
+        min-width: 0;
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #05060a;
+        overflow: hidden;
+      }
+      #screen {
+        display: block;
+        touch-action: none; /* we handle all gestures manually */
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+        background: #000;
+      }
+      #hint {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        color: #8993a6;
+        font-size: 14px;
+        pointer-events: none;
+        text-align: center;
+        padding: 0 20px;
+      }
+      #hint.hidden {
+        display: none;
+      }
+
+      /* ---------- bottom toolbar ---------- */
+      #toolbar {
+        flex: 0 0 auto;
+        background: #12151c;
+        border-top: 1px solid #1f2430;
+      }
+      .scrollstrip {
+        display: flex;
+        gap: 8px;
+        padding: 8px 10px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        touch-action: pan-x; /* allow native horizontal scroll here only */
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+      }
+      .scrollstrip::-webkit-scrollbar {
+        display: none;
+      }
+      .pbtn {
+        flex: 0 0 auto;
+        background: #1b2029;
+        color: #e8edf5;
+        border: 1px solid #2a3140;
+        border-radius: 10px;
+        padding: 8px 12px;
+        font-size: 13px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 2px;
+        min-width: 58px;
+      }
+      .pbtn .ic {
+        font-size: 17px;
+        line-height: 1;
+      }
+      .pbtn:active {
+        background: #2a3346;
+        border-color: #4da3ff;
+        transform: scale(0.96);
+      }
+
+      #quickkeys {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 0 10px 8px 10px;
+        overflow-x: auto;
+        touch-action: pan-x;
+      }
+      .qkbtn {
+        flex: 0 0 auto;
+        background: #1b2029;
+        color: #e8edf5;
+        border: 1px solid #2a3140;
+        border-radius: 10px;
+        padding: 9px 12px;
+        font-size: 13px;
+        min-width: 44px;
+        min-height: 40px;
+      }
+      .qkbtn:active {
+        background: #2a3346;
+        border-color: #4da3ff;
+        transform: scale(0.96);
+      }
+
+      .arrows {
+        flex: 0 0 auto;
+        display: grid;
+        grid-template-columns: repeat(3, 38px);
+        grid-template-rows: repeat(2, 38px);
+        gap: 4px;
+      }
+      .arrows button {
+        background: #1b2029;
+        color: #e8edf5;
+        border: 1px solid #2a3140;
+        border-radius: 8px;
+        font-size: 15px;
+      }
+      .arrows button:active {
+        background: #2a3346;
+        border-color: #4da3ff;
+      }
+      .arrows .a-up {
+        grid-column: 2;
+        grid-row: 1;
+      }
+      .arrows .a-left {
+        grid-column: 1;
+        grid-row: 2;
+      }
+      .arrows .a-down {
+        grid-column: 2;
+        grid-row: 2;
+      }
+      .arrows .a-right {
+        grid-column: 3;
+        grid-row: 2;
+      }
+
+      /* ---------- Claude Code shortcut palette (collapsible) ---------- */
+      #ccPalette {
+        border-top: 1px solid #1f2430;
+      }
+      .ccbtn {
+        white-space: nowrap;
+        padding: 9px 14px;
+        font-weight: 600;
+      }
+      #ccMoreRow {
+        display: flex;
+        justify-content: flex-end;
+        padding: 0 10px 6px;
+      }
+      #ccMoreToggle {
+        min-width: auto;
+        padding: 6px 12px;
+        font-size: 12px;
+        color: #8993a6;
+      }
+
+      /* ---------- settings panel (overlay) ---------- */
+      #settings {
+        position: fixed;
+        inset: 0;
+        z-index: 50;
+        background: rgba(0, 0, 0, 0.55);
+        display: flex;
+        align-items: flex-end;
+        justify-content: center;
+      }
+      #settings.hidden {
+        display: none;
+      }
+      #settings .panel {
+        width: 100%;
+        max-width: 480px;
+        background: #12151c;
+        border: 1px solid #262c3a;
+        border-radius: 16px 16px 0 0;
+        padding: 16px 18px calc(16px + env(safe-area-inset-bottom));
+        max-height: 85vh;
+        overflow-y: auto;
+        touch-action: pan-y;
+      }
+      #settings h2 {
+        margin: 0 0 12px;
+        font-size: 16px;
+        color: #e8edf5;
+      }
+      #settings label {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 13px;
+        color: #b7bfcd;
+        margin: 12px 0;
+      }
+      #settings label span.name {
+        flex: 0 0 62px;
+      }
+      #settings label input[type="range"] {
+        flex: 1;
+      }
+      #settings label span.val {
+        flex: 0 0 42px;
+        text-align: right;
+        color: #e8edf5;
+        font-variant-numeric: tabular-nums;
+      }
+      .settings-row {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin: 14px 0;
+      }
+      .settings-row button {
+        flex: 1 1 auto;
+        background: #1b2029;
+        color: #e8edf5;
+        border: 1px solid #2a3140;
+        border-radius: 10px;
+        padding: 10px 8px;
+        font-size: 13px;
+        min-width: 100px;
+      }
+      .settings-row button:active {
+        background: #2a3346;
+        border-color: #4da3ff;
+      }
+      #forgetPinBtn {
+        border-color: #7a2a2a !important;
+        color: #ff9a9a;
+      }
+      .stats {
+        font-size: 12px;
+        color: #8993a6;
+        margin: 10px 0 4px;
+      }
+      #closeSettings {
+        width: 100%;
+        margin-top: 10px;
+        padding: 12px;
+        border-radius: 10px;
+        background: #4da3ff;
+        color: #06101c;
+        border: none;
+        font-weight: 600;
+        font-size: 14px;
+      }
+
+      /* ---------- landscape compaction ----------
+     Phones in landscape have ~330-400px of vertical space total, so every
+     px of chrome (top status bar + bottom toolbar) directly steals from the
+     streamed screen. These rules shrink chrome padding/fonts/buttons and cap
+     the toolbar's height (scrolling internally, so an open #ccPalette can't
+     push #stage toward zero height) even when NOT in immersive mode. */
+      @media (orientation: landscape) {
+        #topbar {
+          padding: 3px 8px;
+          gap: 6px;
+        }
+        #topbar .iconbtn {
+          width: 30px;
+          height: 26px;
+          font-size: 14px;
+        }
+        #ccToggle {
+          padding: 0 8px;
+          font-size: 12px;
+        }
+        #zoomResetBtn {
+          padding: 0 7px;
+          font-size: 11px;
+        }
+        #fpsLabel {
+          font-size: 11px;
+          min-width: 42px;
+        }
+        .dot {
+          width: 9px;
+          height: 9px;
+        }
+
+        /* Cap total toolbar height so a long/open ccPalette can't crush the
+         stage; the toolbar becomes its own internally-scrolling region. */
+        #toolbar {
+          max-height: 45vh;
+          overflow-y: auto;
+          touch-action: pan-y;
+          -webkit-overflow-scrolling: touch;
+        }
+        .scrollstrip {
+          padding: 5px 8px;
+          gap: 6px;
+        }
+        .pbtn {
+          padding: 5px 9px;
+          font-size: 11px;
+          min-width: 46px;
+          gap: 1px;
+        }
+        .pbtn .ic {
+          font-size: 14px;
+        }
+        #quickkeys {
+          padding: 0 8px 5px 8px;
+          gap: 6px;
+        }
+        .qkbtn {
+          padding: 6px 9px;
+          font-size: 11px;
+          min-width: 36px;
+          min-height: 32px;
+        }
+        .arrows {
+          grid-template-columns: repeat(3, 30px);
+          grid-template-rows: repeat(2, 30px);
+        }
+        .arrows button {
+          font-size: 13px;
+        }
+
+        /* CC palette gets its own sane cap + scroll too (belt-and-suspenders
+         with the #toolbar cap above, since it's the tallest sub-region). */
+        #ccPalette {
+          max-height: 30vh;
+          overflow-y: auto;
+          touch-action: pan-y;
+          -webkit-overflow-scrolling: touch;
+        }
+      }
+
+      /* ---------- offscreen keyboard-capture input ----------
+     Kept inside the viewport (top-left, 1x1, near-zero opacity) rather than
+     translated far off-screen: some mobile browsers refuse to open the soft
+     keyboard for, or auto-scroll violently to reveal, inputs positioned
+     outside the visual viewport. This stays "on screen" to the browser but
+     invisible/inert to the user. */
+      #kbInput {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 1px;
+        height: 1px;
+        opacity: 0.01;
+        border: 0;
+        outline: none;
+        padding: 0;
+        margin: 0;
+        font-size: 16px; /* prevents iOS auto-zoom-on-focus */
+        background: transparent;
+        color: transparent;
+        caret-color: transparent;
+        z-index: -1;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div id="topbar">
+        <span id="statusDot" class="dot amber" title="connecting"></span>
+        <span id="fpsLabel">-- fps</span>
+        <div class="spacer"></div>
+        <button
+          id="ccToggle"
+          class="iconbtn"
+          aria-pressed="false"
+          title="Claude Code shortcuts"
+        >
+          &#955; CC
+        </button>
+        <button
+          id="zoomResetBtn"
+          class="iconbtn"
+          title="Reset zoom"
+          style="display: none"
+        >
+          1:1
+        </button>
+        <button
+          id="kbToggle"
+          class="iconbtn"
+          aria-pressed="false"
+          title="Keyboard"
+        >
+          &#9000;
+        </button>
+        <button
+          id="immersiveBtn"
+          class="iconbtn"
+          aria-pressed="false"
+          title="Hide controls"
+        >
+          &#9974;
+        </button>
+        <button id="gearBtn" class="iconbtn" title="Settings">&#9881;</button>
+      </div>
+
+      <div id="stage">
+        <canvas id="screen" width="1280" height="720"></canvas>
+        <div id="hint">Connecting&hellip;</div>
+        <button id="immersiveRestore" class="hidden" title="Show controls">
+          &#9974;
+        </button>
+      </div>
+
+      <div id="toolbar">
+        <div id="presetStrip" class="scrollstrip">
+          <button class="pbtn" data-preset="start">
+            <span class="ic">&#8862;</span>Start
+          </button>
+          <button class="pbtn" data-preset="search">
+            <span class="ic">&#128269;</span>Search
+          </button>
+          <button class="pbtn" data-preset="file_explorer">
+            <span class="ic">&#128193;</span>Files
+          </button>
+          <button class="pbtn" data-preset="chrome">
+            <span class="ic">&#127760;</span>Chrome
+          </button>
+          <button class="pbtn" data-preset="terminal">
+            <span class="ic">&#9646;_</span>Term
+          </button>
+          <button class="pbtn" data-preset="claude">
+            <span class="ic">&#10024;</span>Claude
+          </button>
+          <button class="pbtn" data-preset="switch">
+            <span class="ic">&#8644;</span>Switch
+          </button>
+          <button class="pbtn" data-preset="task_view">
+            <span class="ic">&#8862;&#8677;</span>Tasks
+          </button>
+          <button class="pbtn" data-preset="show_desktop">
+            <span class="ic">&#128421;</span>Desktop
+          </button>
+          <button class="pbtn" data-preset="close_window">
+            <span class="ic">&#10006;</span>Close
+          </button>
+        </div>
+        <div id="quickkeys">
+          <button class="qkbtn" data-key="esc">Esc</button>
+          <button class="qkbtn" data-key="enter">Enter</button>
+          <button class="qkbtn" data-key="tab">Tab</button>
+          <button class="qkbtn" data-combo="ctrl,c">Ctrl+C</button>
+          <button class="qkbtn" data-combo="ctrl,v">Ctrl+V</button>
+          <div class="arrows">
+            <button class="a-up" data-key="up">&#8593;</button>
+            <button class="a-left" data-key="left">&#8592;</button>
+            <button class="a-down" data-key="down">&#8595;</button>
+            <button class="a-right" data-key="right">&#8594;</button>
+          </div>
+        </div>
+        <div id="ccPalette" class="hidden">
+          <div id="ccEssential" class="scrollstrip"></div>
+          <div id="ccMoreRow">
+            <button id="ccMoreToggle" class="qkbtn">More &#9662;</button>
+          </div>
+          <div id="ccMore" class="scrollstrip hidden"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- hidden field used solely to raise the mobile soft keyboard and capture text -->
+    <input
+      id="kbInput"
+      type="text"
+      autocapitalize="off"
+      autocorrect="off"
+      autocomplete="off"
+      spellcheck="false"
+      inputmode="text"
+      enterkeyhint="enter"
+    />
+
+    <div id="settings" class="hidden">
+      <div class="panel">
+        <h2>Settings</h2>
+        <label
+          ><span class="name">Quality</span
+          ><input
+            type="range"
+            id="qQuality"
+            min="10"
+            max="90"
+            value="70"
+          /><span class="val" id="qQualityVal">70</span></label
+        >
+        <label
+          ><span class="name">FPS</span
+          ><input type="range" id="qFps" min="1" max="30" value="15" /><span
+            class="val"
+            id="qFpsVal"
+            >15</span
+          ></label
+        >
+        <label
+          ><span class="name">Width</span
+          ><input
+            type="range"
+            id="qWidth"
+            min="640"
+            max="1920"
+            step="160"
+            value="1280"
+          /><span class="val" id="qWidthVal">1280</span></label
+        >
+        <div class="settings-row">
+          <button id="fullscreenBtn">Fullscreen</button>
+          <button id="reconnectBtn">Reconnect</button>
+          <button id="forgetPinBtn">Forget PIN</button>
+        </div>
+        <div class="stats">
+          Measured FPS: <span id="statFps">0</span> &middot; Last frame:
+          <span id="statKb">0</span> KB
+        </div>
+        <div id="installBanner" class="stats">
+          <a
+            id="installApkLink"
+            href="/app.apk"
+            style="color: #4da3ff; text-decoration: none; font-weight: 600"
+            >&#11015; Install Android app (.apk)</a
+          >
+        </div>
+        <button id="closeSettings">Close</button>
+      </div>
+    </div>
+
+    <script>
+      (function () {
+        "use strict";
+
+        /* =========================================================================
+         * Constants & element refs
+         * ========================================================================= */
+        var WS_URL =
+          (location.protocol === "https:" ? "wss" : "ws") +
+          "://" +
+          location.host +
+          "/ws";
+        var PIN_KEY = "mla_pin";
+        var RECONNECT_BASE = 500;
+        var RECONNECT_MAX = 8000;
+        var RECONNECT_FACTOR = 1.7;
+        var DRAG_PX_THRESHOLD = 10; // px of movement before a single touch becomes a drag
+        var LONGPRESS_MS = 500; // ms of stationary hold before right-click fires
+        var DOUBLETAP_MS = 300; // max gap between taps to count as a double tap
+        var DOUBLETAP_PX = 34; // max distance between taps to count as a double tap
+        var SCROLL_PX_PER_STEP = 28; // px of two-finger movement per wheel "step"
+        var KB_SENTINEL = "​"; // zero-width space kept in the hidden field at all times
+        var ZOOM_DIST_THRESHOLD = 14; // px change in finger separation to classify a two-finger gesture as zoom/pan
+        var SCROLL_PX_THRESHOLD = 10; // px centroid movement (distance held ~constant) to classify as scroll
+        var VIEW_MIN_SCALE = 1;
+        var VIEW_MAX_SCALE = 6;
+        var VIEW_SNAP_SCALE = 1.02; // scale <= this snaps back to exactly 1 with pan reset
+
+        var canvas = document.getElementById("screen");
+        var ctx = canvas.getContext("2d", { alpha: false });
+        var stage = document.getElementById("stage");
+        var hint = document.getElementById("hint");
+        var topbar = document.getElementById("topbar");
+        var toolbar = document.getElementById("toolbar");
+        var statusDot = document.getElementById("statusDot");
+        var fpsLabel = document.getElementById("fpsLabel");
+        var kbInput = document.getElementById("kbInput");
+        var kbToggle = document.getElementById("kbToggle");
+        var gearBtn = document.getElementById("gearBtn");
+        var immersiveBtn = document.getElementById("immersiveBtn");
+        var immersiveRestore = document.getElementById("immersiveRestore");
+        var settingsPanel = document.getElementById("settings");
+        var closeSettingsBtn = document.getElementById("closeSettings");
+        var qQuality = document.getElementById("qQuality");
+        var qFps = document.getElementById("qFps");
+        var qWidth = document.getElementById("qWidth");
+        var qQualityVal = document.getElementById("qQualityVal");
+        var qFpsVal = document.getElementById("qFpsVal");
+        var qWidthVal = document.getElementById("qWidthVal");
+        var fullscreenBtn = document.getElementById("fullscreenBtn");
+        var reconnectBtn = document.getElementById("reconnectBtn");
+        var forgetPinBtn = document.getElementById("forgetPinBtn");
+        var statFps = document.getElementById("statFps");
+        var statKb = document.getElementById("statKb");
+        var ccToggle = document.getElementById("ccToggle");
+        var ccPalette = document.getElementById("ccPalette");
+        var ccEssential = document.getElementById("ccEssential");
+        var ccMore = document.getElementById("ccMore");
+        var ccMoreToggle = document.getElementById("ccMoreToggle");
+        var zoomResetBtn = document.getElementById("zoomResetBtn");
+        var installBanner = document.getElementById("installBanner");
+
+        /* =========================================================================
+         * Service worker (PWA shell) — best-effort, never block the page on it
+         * ========================================================================= */
+        if ("serviceWorker" in navigator) {
+          window.addEventListener("load", function () {
+            navigator.serviceWorker.register("/sw.js").catch(function () {});
+          });
+        }
+
+        /* =========================================================================
+         * WebSocket connection + auto-reconnect with capped exponential backoff
+         * ========================================================================= */
+        var ws = null;
+        var authed = false;
+        var authRequiredSeen = false;
+        var streamInfo = null; // {w,h,sw,sh} from server "info"
+        var reconnectDelay = RECONNECT_BASE;
+        var fastReconnectNext = false; // set true right after auth_fail for a snappier retry
+        var frameEverDrawn = false;
+        var authGateActive = false; // true once 3 consecutive auth failures gate auto-reconnect
+
+        function setStatus(state) {
+          statusDot.className =
+            "dot " +
+            (state === "connected"
+              ? "green"
+              : state === "connecting"
+                ? "amber"
+                : "red");
+          statusDot.title = state;
+        }
+
+        function setHint(text) {
+          if (text == null) {
+            hint.classList.add("hidden");
+            return;
+          }
+          hint.textContent = text;
+          hint.classList.remove("hidden");
+        }
+
+        function sendJSON(obj) {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify(obj));
+            } catch (e) {}
+          }
+        }
+
+        function connect() {
+          setStatus("connecting");
+          if (!frameEverDrawn) setHint("Connecting…");
+          authed = false;
+          authRequiredSeen = false;
+          try {
+            ws = new WebSocket(WS_URL);
+          } catch (e) {
+            scheduleReconnect();
+            return;
+          }
+          ws.binaryType = "blob"; // binary frames are raw JPEG bytes -> Blob -> createImageBitmap
+          ws.onopen = function () {
+            reconnectDelay = RECONNECT_BASE;
+            setStatus("connected");
+          };
+          ws.onclose = function () {
+            setStatus("disconnected");
+            if (authGateActive) return; // gated: wait for user tap on the hint to retry
+            scheduleReconnect();
+          };
+          ws.onerror = function () {
+            /* onclose follows; nothing extra to do */
+          };
+          ws.onmessage = onMessage;
+        }
+
+        function scheduleReconnect() {
+          var delay = fastReconnectNext ? 300 : reconnectDelay;
+          fastReconnectNext = false;
+          reconnectDelay = Math.min(
+            RECONNECT_MAX,
+            Math.round(reconnectDelay * RECONNECT_FACTOR),
+          );
+          setTimeout(connect, delay);
+        }
+
+        function forceReconnect() {
+          authGateActive = false;
+          reconnectDelay = RECONNECT_BASE;
+          if (ws) {
+            try {
+              ws.close();
+            } catch (e) {}
+          } else {
+            connect();
+          }
+        }
+
+        /* =========================================================================
+         * PIN auth flow
+         * ========================================================================= */
+        function getStoredPin() {
+          return localStorage.getItem(PIN_KEY);
+        }
+        function setStoredPin(p) {
+          localStorage.setItem(PIN_KEY, p);
+        }
+        function clearStoredPin() {
+          localStorage.removeItem(PIN_KEY);
+        }
+
+        var authFailCount = 0;
+
+        function showPinRetry() {
+          hint.textContent = "Wrong or missing PIN — tap here to re-enter";
+          hint.classList.remove("hidden");
+          hint.style.pointerEvents = "auto";
+          var onRetryTap = function () {
+            hint.style.pointerEvents = "";
+            hint.removeEventListener("click", onRetryTap);
+            authFailCount = 0;
+            clearStoredPin();
+            forceReconnect();
+          };
+          hint.addEventListener("click", onRetryTap);
+        }
+
+        function handleAuthRequired() {
+          authRequiredSeen = true;
+          setHint("PIN required…");
+          var entered = getStoredPin();
+          if (entered === null) {
+            if (document.hidden) {
+              return;
+            }
+            entered = window.prompt("Enter PIN for remote access:", "");
+            if (entered === null) {
+              // user cancelled - don't store/send anything, don't loop.
+              showPinRetry();
+              return;
+            }
+            setStoredPin(entered);
+          }
+          sendJSON({ t: "auth", pin: entered });
+        }
+
+        document.addEventListener("visibilitychange", function () {
+          if (!document.hidden && !authed) {
+            forceReconnect();
+          }
+        });
+
+        /* =========================================================================
+         * Message handling: text (JSON control) vs binary (JPEG frame)
+         * ========================================================================= */
+        function onMessage(evt) {
+          if (typeof evt.data === "string") {
+            var msg;
+            try {
+              msg = JSON.parse(evt.data);
+            } catch (e) {
+              return;
+            }
+            handleControlMessage(msg);
+          } else {
+            handleFrame(evt.data);
+          }
+        }
+
+        var slidersUserTouched = false;
+        var infoSeen = false;
+
+        function applyServerQDefaults(q) {
+          if (!q || slidersUserTouched) return;
+          if (typeof q.quality === "number") {
+            qQuality.value = q.quality;
+            qQualityVal.textContent = qQuality.value;
+          }
+          if (typeof q.fps === "number") {
+            qFps.value = q.fps;
+            qFpsVal.textContent = qFps.value;
+          }
+          if (typeof q.width === "number") {
+            qWidth.value = q.width;
+            qWidthVal.textContent = qWidth.value;
+          }
+        }
+
+        function handleControlMessage(msg) {
+          switch (msg.t) {
+            case "info":
+              streamInfo = msg;
+              layoutCanvas();
+              if (!infoSeen) {
+                infoSeen = true;
+                applyServerQDefaults(msg.q);
+              }
+              break;
+            case "auth_required":
+              handleAuthRequired();
+              break;
+            case "auth_ok":
+              authed = true;
+              authFailCount = 0;
+              if (!frameEverDrawn) setHint("Waiting for stream…");
+              break;
+            case "auth_fail":
+              authed = false;
+              authFailCount++;
+              clearStoredPin();
+              if (authFailCount >= 3) {
+                authGateActive = true;
+                showPinRetry();
+                // Stop the fast prompt/reconnect loop; wait for the user to tap to retry.
+              } else {
+                fastReconnectNext = true; // server will close(); retry quickly so the prompt reappears fast
+              }
+              break;
+            case "pong":
+              break;
+            case "error":
+              console.warn("server error:", msg.msg);
+              break;
+          }
+        }
+
+        var frameCount = 0,
+          lastFpsTime = performance.now(),
+          measuredFps = 0,
+          lastFrameKB = 0;
+        var frameSeq = 0,
+          lastDrawnSeq = -1;
+
+        function handleFrame(blob) {
+          frameEverDrawn = true;
+          setHint(null);
+          lastFrameKB = blob.size / 1024;
+          var seq = ++frameSeq;
+          createImageBitmap(blob)
+            .then(function (bitmap) {
+              if (seq > lastDrawnSeq) {
+                lastDrawnSeq = seq;
+                drawFrame(bitmap);
+              }
+              if (bitmap.close) bitmap.close();
+            })
+            .catch(function () {
+              /* corrupt/partial frame - skip */
+            });
+
+          frameCount++;
+          var now = performance.now();
+          var elapsed = now - lastFpsTime;
+          if (elapsed >= 1000) {
+            measuredFps = (frameCount * 1000) / elapsed;
+            frameCount = 0;
+            lastFpsTime = now;
+            fpsLabel.textContent = measuredFps.toFixed(1) + " fps";
+            statFps.textContent = measuredFps.toFixed(1);
+            statKb.textContent = lastFrameKB.toFixed(1);
+          }
+        }
+
+        function drawFrame(bitmap) {
+          // Defensive fallback: if we somehow haven't sized the canvas backing store yet
+          // (e.g. a frame arrived before "info"), size it from the bitmap itself.
+          if (
+            canvas.width !== bitmap.width ||
+            canvas.height !== bitmap.height
+          ) {
+            if (!streamInfo) {
+              canvas.width = bitmap.width;
+              canvas.height = bitmap.height;
+              fitCanvas();
+            }
+          }
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        }
+
+        /* =========================================================================
+         * Canvas sizing / letterbox fit
+         * The canvas element's CSS box IS the displayed image rect (no extra
+         * offset math needed) — we size canvas.style.width/height to the fitted
+         * box and center it in #stage via flexbox; #stage's own background shows
+         * through as the letterbox bars. Input mapping then just reads
+         * canvas.getBoundingClientRect().
+         * ========================================================================= */
+        function layoutCanvas() {
+          if (streamInfo && streamInfo.sw && streamInfo.sh) {
+            if (
+              canvas.width !== streamInfo.sw ||
+              canvas.height !== streamInfo.sh
+            ) {
+              canvas.width = streamInfo.sw;
+              canvas.height = streamInfo.sh;
+            }
+          }
+          fitCanvas();
+        }
+
+        function fitCanvas() {
+          var cw = stage.clientWidth,
+            ch = stage.clientHeight;
+          if (!cw || !ch || !canvas.width || !canvas.height) return;
+          var scale = Math.min(cw / canvas.width, ch / canvas.height);
+          var dw = Math.max(1, Math.round(canvas.width * scale));
+          var dh = Math.max(1, Math.round(canvas.height * scale));
+          canvas.style.width = dw + "px";
+          canvas.style.height = dh + "px";
+          // The letterbox fit (above) is the BASE box; pinch-zoom/pan stacks an
+          // additional CSS transform on top of it (see applyViewTransform), so
+          // re-fitting (e.g. on rotate/resize) must re-clamp + reapply that
+          // transform against the new base box.
+          clampView();
+          applyViewTransform();
+        }
+
+        /* =========================================================================
+         * Pinch-zoom / pan view state (client-side only — never moves the
+         * remote cursor). Applied as an ADDITIONAL CSS transform layered on top
+         * of the base letterbox fit set above. Because canvas.getBoundingClientRect()
+         * reflects CSS transforms, mapPoint() (used by all touch handling) keeps
+         * mapping taps to the correct screen point with no extra math needed here.
+         * ========================================================================= */
+        var viewScale = 1,
+          viewTx = 0,
+          viewTy = 0;
+
+        /* The canvas's own (untransformed) box position/size, derived from the
+         * flex-centered layout in #stage. Transform doesn't affect layout, so
+         * this stays valid regardless of the current viewScale/viewTx/viewTy. */
+        function getBaseRect() {
+          var stageRect = stage.getBoundingClientRect();
+          var dw = parseFloat(canvas.style.width) || canvas.width || 1;
+          var dh = parseFloat(canvas.style.height) || canvas.height || 1;
+          return {
+            left: stageRect.left + (stageRect.width - dw) / 2,
+            top: stageRect.top + (stageRect.height - dh) / 2,
+            width: dw,
+            height: dh,
+            stageRect: stageRect,
+          };
+        }
+
+        /* Keep the scaled canvas from being panned so far it leaves gaps inside
+         * the #stage viewport when zoomed in; CENTER on any axis where the
+         * scaled canvas can't fully cover the viewport anyway (rather than
+         * pinning to 0, which would drag the image toward the top-left). */
+        function clampView() {
+          if (viewScale <= VIEW_MIN_SCALE + 0.0001) {
+            viewTx = 0;
+            viewTy = 0;
+            return;
+          }
+          var base = getBaseRect();
+          var stageRect = base.stageRect;
+          var scaledW = base.width * viewScale,
+            scaledH = base.height * viewScale;
+
+          if (scaledW <= stageRect.width) {
+            viewTx =
+              stageRect.left - base.left + (stageRect.width - scaledW) / 2;
+          } else {
+            var minTx = stageRect.right - scaledW - base.left;
+            var maxTx = stageRect.left - base.left;
+            viewTx = Math.min(maxTx, Math.max(minTx, viewTx));
+          }
+
+          if (scaledH <= stageRect.height) {
+            viewTy =
+              stageRect.top - base.top + (stageRect.height - scaledH) / 2;
+          } else {
+            var minTy = stageRect.bottom - scaledH - base.top;
+            var maxTy = stageRect.top - base.top;
+            viewTy = Math.min(maxTy, Math.max(minTy, viewTy));
+          }
+        }
+
+        function applyViewTransform() {
+          canvas.style.transformOrigin = "0 0";
+          canvas.style.transform =
+            "translate(" +
+            viewTx +
+            "px," +
+            viewTy +
+            "px) scale(" +
+            viewScale +
+            ")";
+          if (zoomResetBtn)
+            zoomResetBtn.style.display =
+              viewScale > VIEW_MIN_SCALE ? "" : "none";
+        }
+
+        if (zoomResetBtn) {
+          zoomResetBtn.addEventListener("click", function () {
+            viewScale = 1;
+            viewTx = 0;
+            viewTy = 0;
+            applyViewTransform();
+          });
+        }
+
+        /* =========================================================================
+         * Immersive mode: hide #topbar + #toolbar so the streamed screen fills
+         * the whole viewport (biggest win in landscape, where chrome eats a
+         * large fraction of the ~330-400px of available height). A small
+         * translucent floating handle (#immersiveRestore, cornered top-right,
+         * above the canvas) brings the chrome back. Touch gestures on the
+         * canvas are untouched either way — only the surrounding chrome toggles.
+         * ========================================================================= */
+        var immersiveActive = false;
+        function setImmersive(on) {
+          immersiveActive = on;
+          if (topbar) topbar.classList.toggle("hidden", on);
+          if (toolbar) toolbar.classList.toggle("hidden", on);
+          if (immersiveRestore)
+            immersiveRestore.classList.toggle("hidden", !on);
+          fitCanvas(); // #stage just resized (chrome hidden/shown) — re-fit + re-clamp.
+        }
+        if (immersiveBtn) {
+          immersiveBtn.addEventListener("click", function () {
+            setImmersive(true);
+          });
+        }
+        if (immersiveRestore) {
+          immersiveRestore.addEventListener("click", function () {
+            setImmersive(false);
+          });
+        }
+
+        if (window.ResizeObserver) {
+          new ResizeObserver(fitCanvas).observe(stage);
+        } else {
+          window.addEventListener("resize", fitCanvas);
+        }
+        // Always wire orientationchange (ResizeObserver on #stage doesn't fire
+        // in every browser purely from a rotation event before layout settles).
+        // Some browsers report stale stage/window sizes for a moment right
+        // after the event fires, so re-fit again a beat later too.
+        window.addEventListener("orientationchange", function () {
+          fitCanvas();
+          setTimeout(fitCanvas, 300);
+        });
+
+        /* Map a client-space (CSS px) point to normalized [0,1] screen coords,
+         * clamped, based on the canvas's current displayed rect. */
+        function mapPoint(clientX, clientY) {
+          var r = canvas.getBoundingClientRect();
+          var x = r.width > 0 ? (clientX - r.left) / r.width : 0;
+          var y = r.height > 0 ? (clientY - r.top) / r.height : 0;
+          if (x < 0) x = 0;
+          else if (x > 1) x = 1;
+          if (y < 0) y = 0;
+          else if (y > 1) y = 1;
+          return { x: x, y: y };
+        }
+
+        /* =========================================================================
+         * Input message senders
+         * ========================================================================= */
+        function sendMove(n) {
+          sendJSON({ t: "move", x: n.x, y: n.y });
+        }
+        function sendDown(n, button) {
+          sendJSON({ t: "down", x: n.x, y: n.y, button: button });
+        }
+        function sendUp(n, button) {
+          sendJSON({ t: "up", x: n.x, y: n.y, button: button });
+        }
+        function sendClick(n, button, dbl) {
+          sendJSON({
+            t: "click",
+            x: n.x,
+            y: n.y,
+            button: button,
+            double: !!dbl,
+          });
+        }
+        function sendScroll(n, dy, dx) {
+          var m = { t: "scroll", x: n.x, y: n.y, dy: dy };
+          if (dx) m.dx = dx;
+          sendJSON(m);
+        }
+
+        /* rAF-throttled drag "move" sender (~60/s max) */
+        var pendingMoveNorm = null,
+          moveRafQueued = false;
+        function queueMove(n) {
+          pendingMoveNorm = n;
+          if (moveRafQueued) return;
+          moveRafQueued = true;
+          requestAnimationFrame(function () {
+            moveRafQueued = false;
+            if (pendingMoveNorm) sendMove(pendingMoveNorm);
+          });
+        }
+
+        /* rAF-throttled two-finger scroll sender: converts accumulated pixel
+         * movement into integer wheel steps, keeping any remainder for next tick. */
+        var scrollRafQueued = false;
+        function queueScrollTick() {
+          if (scrollRafQueued) return;
+          scrollRafQueued = true;
+          requestAnimationFrame(function () {
+            scrollRafQueued = false;
+            if (!gesture || gesture.mode !== "two") return;
+            var stepsY = Math.trunc(gesture.accumDy / SCROLL_PX_PER_STEP);
+            var stepsX = Math.trunc(gesture.accumDx / SCROLL_PX_PER_STEP);
+            if (stepsY !== 0 || stepsX !== 0) {
+              gesture.accumDy -= stepsY * SCROLL_PX_PER_STEP;
+              gesture.accumDx -= stepsX * SCROLL_PX_PER_STEP;
+              sendScroll(
+                gesture.curNorm || gesture.startNorm,
+                stepsY,
+                stepsX || undefined,
+              );
+            }
+          });
+        }
+
+        function touchDist(t0, t1) {
+          var dx = t0.clientX - t1.clientX,
+            dy = t0.clientY - t1.clientY;
+          return Math.sqrt(dx * dx + dy * dy);
+        }
+
+        /* rAF-throttled pinch-zoom + pan applier: mutates the canvas's CSS
+         * transform directly (GPU-composited, no re-layout triggered by this
+         * write itself) once per animation frame no matter how many touchmove
+         * events arrived in between. Never touches the remote cursor. */
+        var zoomRafQueued = false;
+        function queueZoomPanTick() {
+          if (zoomRafQueued) return;
+          zoomRafQueued = true;
+          requestAnimationFrame(function () {
+            zoomRafQueued = false;
+            if (!gesture || gesture.mode !== "two" || gesture.kind !== "zoom")
+              return;
+            applyPinchPan();
+          });
+        }
+
+        function applyPinchPan() {
+          var cx = gesture.pendingCX,
+            cy = gesture.pendingCY,
+            dist = gesture.pendingDist;
+          if (cx == null) return;
+          var oldS = viewScale,
+            oldTx = viewTx,
+            oldTy = viewTy;
+          var ratio = gesture.lastDist > 0 ? dist / gesture.lastDist : 1;
+          var newS = oldS * ratio;
+          if (newS < VIEW_MIN_SCALE) newS = VIEW_MIN_SCALE;
+          else if (newS > VIEW_MAX_SCALE) newS = VIEW_MAX_SCALE;
+
+          var base = getBaseRect();
+          // Focal-point pinch zoom: anchor on the PREVIOUS centroid (not the
+          // current one) so the point under the fingers stays fixed with no
+          // residual drift when zoom and pan happen in the same tick.
+          var flx = gesture.lastCX - base.left,
+            fly = gesture.lastCY - base.top;
+          var txZoom = flx - (flx - oldTx) * (newS / oldS);
+          var tyZoom = fly - (fly - oldTy) * (newS / oldS);
+          // Plus straight centroid-movement pan on top.
+          var dxPan = cx - gesture.lastCX,
+            dyPan = cy - gesture.lastCY;
+
+          viewScale = newS;
+          viewTx = txZoom + dxPan;
+          viewTy = tyZoom + dyPan;
+
+          gesture.lastDist = dist;
+          gesture.lastCX = cx;
+          gesture.lastCY = cy;
+
+          if (viewScale <= VIEW_SNAP_SCALE) {
+            viewScale = 1;
+            viewTx = 0;
+            viewTy = 0;
+          }
+          clampView();
+          applyViewTransform();
+        }
+
+        /* =========================================================================
+         * Touch gesture state machine (DIRECT ABSOLUTE input mode)
+         *
+         * `gesture` holds exactly one active interpretation at a time:
+         *   mode 'single' -> tap / double-tap / long-press-right-click / drag
+         *   mode 'two'    -> two-finger tap (right click) / two-finger scroll
+         *                    / two-finger pinch-zoom+pan (view-only, never
+         *                    moves the remote cursor)
+         *
+         * Two-finger gestures additionally carry a `kind` that is decided ONCE
+         * early in the gesture and then sticky for the rest of it:
+         *   - if |fingerDistance - initialDistance| exceeds ZOOM_DIST_THRESHOLD
+         *     at any point -> 'zoom' (pinch/pan) for the rest of the gesture.
+         *   - else if the centroid has moved > SCROLL_PX_THRESHOLD while the
+         *     finger distance stayed ~constant -> 'scroll' (existing behavior).
+         *   - if the view is already zoomed in (viewScale > 1) when the
+         *     gesture starts, `kind` is forced to 'zoom' immediately so the
+         *     user can always pan while zoomed (they zoom back to 1x, or use
+         *     the Claude Code palette's PgUp/PgDn, to scroll instead).
+         *
+         * Finger-count transitions are handled explicitly:
+         *   - touchstart with an existing gesture => the finger count changed
+         *     mid-gesture; the old gesture is *cancelled* (not finalized as a
+         *     tap/click — it was interrupted, not deliberately released), then a
+         *     fresh gesture begins for the new touch list.
+         *   - touchend/touchcancel *finalizes* the current gesture (tap, drag-up,
+         *     or two-finger-tap-as-right-click), then if fingers remain on the
+         *     glass, a new gesture begins for them.
+         * ========================================================================= */
+        var gesture = null;
+        var lockNewGestures = false; // true after any two-finger gesture until all fingers lift
+        var lastTapTime = 0,
+          lastTapClientX = 0,
+          lastTapClientY = 0;
+        var pendingTapTimer = null;
+
+        canvas.addEventListener("touchstart", onTouchStart, { passive: false });
+        canvas.addEventListener("touchmove", onTouchMove, { passive: false });
+        canvas.addEventListener("touchend", onTouchEnd, { passive: false });
+        canvas.addEventListener("touchcancel", onTouchEnd, { passive: false });
+        canvas.addEventListener("contextmenu", function (e) {
+          e.preventDefault();
+        });
+
+        function onTouchStart(e) {
+          e.preventDefault();
+          if (lockNewGestures) return;
+          if (gesture) cancelGestureForTransition();
+          beginGesture(e.touches);
+        }
+
+        function onTouchMove(e) {
+          e.preventDefault();
+          if (!gesture) return;
+          updateGesture(e.touches);
+        }
+
+        function onTouchEnd(e) {
+          e.preventDefault();
+          finalizeGesture();
+          if (e.touches.length === 0) lockNewGestures = false;
+          if (e.touches.length > 0 && !lockNewGestures) beginGesture(e.touches);
+        }
+
+        function beginGesture(touches) {
+          if (touches.length === 1) {
+            var t = touches[0];
+            var norm = mapPoint(t.clientX, t.clientY);
+            var g = {
+              mode: "single",
+              startClientX: t.clientX,
+              startClientY: t.clientY,
+              startNorm: norm,
+              lastNorm: norm,
+              dragging: false,
+              longFired: false,
+              longPressTimer: null,
+            };
+            g.longPressTimer = setTimeout(function () {
+              if (gesture === g && !g.dragging) {
+                g.longFired = true;
+                sendClick(g.startNorm, "right", false);
+              }
+            }, LONGPRESS_MS);
+            gesture = g;
+          } else if (touches.length >= 2) {
+            lockNewGestures = true;
+            var t0 = touches[0],
+              t1 = touches[1];
+            var cx = (t0.clientX + t1.clientX) / 2,
+              cy = (t0.clientY + t1.clientY) / 2;
+            var dist0 = touchDist(t0, t1);
+            gesture = {
+              mode: "two",
+              startClientX: cx,
+              startClientY: cy,
+              lastCX: cx,
+              lastCY: cy,
+              moved: false,
+              accumDy: 0,
+              accumDx: 0,
+              startNorm: mapPoint(cx, cy),
+              curNorm: mapPoint(cx, cy),
+              initialDist: dist0,
+              lastDist: dist0,
+              pendingCX: null,
+              pendingCY: null,
+              pendingDist: null,
+              // If already zoomed in, always treat two fingers as zoom/pan
+              // (never scroll) so the user can pan the zoomed view.
+              kind: viewScale > VIEW_MIN_SCALE ? "zoom" : null,
+            };
+          }
+        }
+
+        function updateGesture(touches) {
+          if (gesture.mode === "single") {
+            var t = touches[0];
+            if (!t) return;
+            var dx = t.clientX - gesture.startClientX,
+              dy = t.clientY - gesture.startClientY;
+            var dist = Math.sqrt(dx * dx + dy * dy);
+            if (
+              !gesture.dragging &&
+              dist > DRAG_PX_THRESHOLD &&
+              !gesture.longFired
+            ) {
+              gesture.dragging = true;
+              clearTimeout(gesture.longPressTimer);
+              sendDown(gesture.startNorm, "left");
+            }
+            if (gesture.dragging) {
+              gesture.lastNorm = mapPoint(t.clientX, t.clientY);
+              queueMove(gesture.lastNorm);
+            }
+          } else if (gesture.mode === "two") {
+            var t0 = touches[0],
+              t1 = touches[1];
+            if (!t0 || !t1) return;
+            var cx = (t0.clientX + t1.clientX) / 2,
+              cy = (t0.clientY + t1.clientY) / 2;
+            var dist = touchDist(t0, t1);
+            var ddx = cx - gesture.startClientX,
+              ddy = cy - gesture.startClientY;
+            var centroidShift = Math.sqrt(ddx * ddx + ddy * ddy);
+            var distDelta = Math.abs(dist - gesture.initialDist);
+            if (
+              centroidShift > DRAG_PX_THRESHOLD ||
+              distDelta > ZOOM_DIST_THRESHOLD
+            )
+              gesture.moved = true;
+
+            // Classify ONCE, then stick with it for the rest of the gesture.
+            if (!gesture.kind) {
+              if (distDelta > ZOOM_DIST_THRESHOLD) {
+                gesture.kind = "zoom";
+              } else if (centroidShift > SCROLL_PX_THRESHOLD) {
+                gesture.kind = "scroll";
+              }
+            }
+
+            if (gesture.kind === "zoom") {
+              gesture.pendingCX = cx;
+              gesture.pendingCY = cy;
+              gesture.pendingDist = dist;
+              gesture.curNorm = mapPoint(cx, cy);
+              queueZoomPanTick();
+            } else if (gesture.kind === "scroll") {
+              // Natural-scroll convention: fingers moving up => content scrolls down (dy > 0).
+              gesture.accumDy += gesture.lastCY - cy;
+              gesture.accumDx += gesture.lastCX - cx;
+              gesture.lastCX = cx;
+              gesture.lastCY = cy;
+              gesture.curNorm = mapPoint(cx, cy);
+              queueScrollTick();
+            } else {
+              // Still undetermined: just track latest centroid/distance so
+              // whichever classification wins starts from continuity.
+              gesture.lastCX = cx;
+              gesture.lastCY = cy;
+              gesture.curNorm = mapPoint(cx, cy);
+            }
+          }
+        }
+
+        /* Interrupted by a finger-count change (not a deliberate release). */
+        function cancelGestureForTransition() {
+          if (!gesture) return;
+          if (gesture.mode === "single") {
+            clearTimeout(gesture.longPressTimer);
+            if (gesture.dragging) sendUp(gesture.lastNorm, "left");
+          }
+          // 'two' mode needs no cleanup: any scroll already sent is just history.
+          gesture = null;
+        }
+
+        /* Deliberate release: finalize tap / drag-up / two-finger-tap-as-right-click. */
+        function finalizeGesture() {
+          if (!gesture) return;
+          if (gesture.mode === "single") {
+            clearTimeout(gesture.longPressTimer);
+            if (gesture.dragging) {
+              sendUp(gesture.lastNorm, "left");
+            } else if (!gesture.longFired) {
+              handleTap(
+                gesture.startNorm,
+                gesture.startClientX,
+                gesture.startClientY,
+              );
+            }
+          } else if (gesture.mode === "two") {
+            if (!gesture.moved) {
+              sendClick(gesture.startNorm, "right", false);
+            }
+          }
+          gesture = null;
+        }
+
+        /* Single vs double tap disambiguation: a tap is deferred briefly so a
+         * following second tap can upgrade it into one double-click instead of
+         * two singles. */
+        function handleTap(norm, clientX, clientY) {
+          var now = performance.now();
+          var dx = clientX - lastTapClientX,
+            dy = clientY - lastTapClientY;
+          var closeEnough = Math.sqrt(dx * dx + dy * dy) <= DOUBLETAP_PX;
+          if (
+            pendingTapTimer &&
+            now - lastTapTime <= DOUBLETAP_MS &&
+            closeEnough
+          ) {
+            clearTimeout(pendingTapTimer);
+            pendingTapTimer = null;
+            lastTapTime = 0;
+            sendClick(norm, "left", true);
+            return;
+          }
+          lastTapTime = now;
+          lastTapClientX = clientX;
+          lastTapClientY = clientY;
+          pendingTapTimer = setTimeout(function () {
+            pendingTapTimer = null;
+            sendClick(norm, "left", false);
+          }, DOUBLETAP_MS);
+        }
+
+        /* Block iOS Safari pinch-zoom gestures (not covered by touch-action). */
+        ["gesturestart", "gesturechange", "gestureend"].forEach(
+          function (name) {
+            document.addEventListener(name, function (e) {
+              e.preventDefault();
+            });
+          },
+        );
+        document.addEventListener("contextmenu", function (e) {
+          e.preventDefault();
+        });
+
+        /* =========================================================================
+         * Preset toolbar & quick keys
+         * ========================================================================= */
+        Array.prototype.forEach.call(
+          document.querySelectorAll("[data-preset]"),
+          function (btn) {
+            btn.addEventListener("click", function () {
+              sendJSON({ t: "preset", id: btn.getAttribute("data-preset") });
+            });
+          },
+        );
+        Array.prototype.forEach.call(
+          document.querySelectorAll("[data-key]"),
+          function (btn) {
+            btn.addEventListener("click", function () {
+              sendJSON({ t: "key", key: btn.getAttribute("data-key") });
+            });
+          },
+        );
+        Array.prototype.forEach.call(
+          document.querySelectorAll("[data-combo]"),
+          function (btn) {
+            btn.addEventListener("click", function () {
+              sendJSON({
+                t: "combo",
+                keys: btn.getAttribute("data-combo").split(","),
+              });
+            });
+          },
+        );
+
+        /* =========================================================================
+         * Claude Code shortcut palette (collapsible, data-driven)
+         *
+         * Each entry sends one of:
+         *   {combo:[...]}  - modifiers + final key, one 'combo' message
+         *   {key:'x'}      - a single named key, one 'key' message
+         *   {text:'x'}     - a literal string, one 'text' message
+         *   {chord:[...]}  - a sequence of the above steps sent ~90ms apart
+         *                    (e.g. Ctrl+X then Ctrl+B) via sendChord().
+         * ========================================================================= */
+        var CC_CHORD_STEP_MS = 90;
+
+        var CC_ESSENTIAL = [
+          { label: "⏎ newline ^J", action: { combo: ["ctrl", "j"] } },
+          { label: "Submit ⏎", action: { key: "enter" } },
+          { label: "Esc", action: { key: "esc" } },
+          { label: "Mode ⇧⇥", action: { combo: ["shift", "tab"] } },
+          { label: "Interrupt ^C", action: { combo: ["ctrl", "c"] } },
+          { label: "Clear ^L", action: { combo: ["ctrl", "l"] } },
+          { label: "Hist ↑", action: { key: "up" } },
+          { label: "Hist ↓", action: { key: "down" } },
+          { label: "Rev-search ^R", action: { combo: ["ctrl", "r"] } },
+          { label: "Tab", action: { key: "tab" } },
+        ];
+
+        var CC_MORE = [
+          {
+            label: "Rewind (Esc Esc)",
+            action: { chord: [{ key: "esc" }, { key: "esc" }] },
+          },
+          { label: "Thinking ⌥T", action: { combo: ["alt", "t"] } },
+          { label: "Fast mode ⌥O", action: { combo: ["alt", "o"] } },
+          { label: "Model picker ⌥P", action: { combo: ["alt", "p"] } },
+          { label: "Transcript ^O", action: { combo: ["ctrl", "o"] } },
+          { label: "Todos ^T", action: { combo: ["ctrl", "t"] } },
+          {
+            label: "Background",
+            action: {
+              chord: [{ combo: ["ctrl", "x"] }, { combo: ["ctrl", "b"] }],
+            },
+          },
+          { label: "Stash ^S", action: { combo: ["ctrl", "s"] } },
+          { label: "Ext editor ^G", action: { combo: ["ctrl", "g"] } },
+          { label: "PgUp", action: { key: "pageup" } },
+          { label: "PgDn", action: { key: "pagedown" } },
+          { label: "Yes", action: { key: "y" } },
+          { label: "No", action: { key: "n" } },
+          { label: "/", action: { text: "/" } },
+          { label: "@", action: { text: "@" } },
+          { label: "#", action: { text: "#" } },
+        ];
+
+        /* Chords are serialized through a module-level FIFO queue so two
+         * rapid chord-button taps never interleave their steps: one chord's
+         * steps always finish (via chained setTimeouts) before the next
+         * queued chord's first step is dispatched. */
+        var chordQueue = [];
+        var chordRunning = false;
+
+        function sendChord(steps) {
+          chordQueue.push(steps);
+          runChordQueue();
+        }
+
+        function runChordQueue() {
+          if (chordRunning) return;
+          var steps = chordQueue.shift();
+          if (!steps) return;
+          chordRunning = true;
+          runChordSteps(steps, 0);
+        }
+
+        function runChordSteps(steps, i) {
+          if (i >= steps.length) {
+            chordRunning = false;
+            runChordQueue();
+            return;
+          }
+          setTimeout(
+            function () {
+              var step = steps[i];
+              if (step.combo) sendJSON({ t: "combo", keys: step.combo });
+              else if (step.key) sendJSON({ t: "key", key: step.key });
+              else if (step.text) sendJSON({ t: "text", text: step.text });
+              runChordSteps(steps, i + 1);
+            },
+            i === 0 ? 0 : CC_CHORD_STEP_MS,
+          );
+        }
+
+        function runCCAction(action) {
+          if (action.chord) sendChord(action.chord);
+          else if (action.combo) sendJSON({ t: "combo", keys: action.combo });
+          else if (action.key) sendJSON({ t: "key", key: action.key });
+          else if (action.text) sendJSON({ t: "text", text: action.text });
+        }
+
+        function buildCCRow(container, items) {
+          if (!container) return;
+          items.forEach(function (item) {
+            var b = document.createElement("button");
+            b.type = "button";
+            b.className = "qkbtn ccbtn";
+            b.textContent = item.label;
+            b.addEventListener("click", function () {
+              runCCAction(item.action);
+            });
+            container.appendChild(b);
+          });
+        }
+
+        buildCCRow(ccEssential, CC_ESSENTIAL);
+        buildCCRow(ccMore, CC_MORE);
+
+        if (ccToggle && ccPalette) {
+          ccToggle.addEventListener("click", function () {
+            var willShow = ccPalette.classList.contains("hidden");
+            ccPalette.classList.toggle("hidden");
+            ccToggle.setAttribute("aria-pressed", willShow ? "true" : "false");
+          });
+        }
+        if (ccMoreToggle && ccMore) {
+          ccMoreToggle.addEventListener("click", function () {
+            ccMore.classList.toggle("hidden");
+            ccMoreToggle.innerHTML = ccMore.classList.contains("hidden")
+              ? "More ▾"
+              : "More ▴";
+          });
+        }
+
+        /* =========================================================================
+         * Keyboard capture
+         *
+         * A hidden text input is focused to raise the mobile soft keyboard.
+         * Two complementary capture paths run at once:
+         *
+         *  1) keydown — reliable for *named* control keys (Enter, Backspace, Tab,
+         *     arrows, etc.) and for physical-keyboard modifier combos
+         *     (Ctrl/Alt+letter). We preventDefault() these so they never touch the
+         *     field's value.
+         *
+         *  2) input (value diffing) — Android IMEs frequently report keydown with
+         *     keyCode 229 ("composing") for regular text and even for Backspace,
+         *     making keydown unreliable for plain characters. Instead we keep a
+         *     sentinel character (U+200B) in the field at all times and diff the
+         *     value on every 'input' event:
+         *       - value still starts with the sentinel + extra chars -> those
+         *         extra chars were typed -> send {t:'text'}.
+         *       - sentinel is gone (field shrank to empty, or was replaced)
+         *         -> the user backspaced over it -> send {t:'key',key:'backspace'}.
+         *     The field is reset to just the sentinel after every event so it
+         *     never grows unbounded and backspace always has something to delete.
+         * ========================================================================= */
+        var NAMED_KEYS = {
+          Enter: "enter",
+          Backspace: "backspace",
+          Tab: "tab",
+          Escape: "esc",
+          ArrowUp: "up",
+          ArrowDown: "down",
+          ArrowLeft: "left",
+          ArrowRight: "right",
+          Home: "home",
+          End: "end",
+          PageUp: "pageup",
+          PageDown: "pagedown",
+          Delete: "delete",
+          Insert: "insert",
+          F1: "f1",
+          F2: "f2",
+          F3: "f3",
+          F4: "f4",
+          F5: "f5",
+          F6: "f6",
+          F7: "f7",
+          F8: "f8",
+          F9: "f9",
+          F10: "f10",
+          F11: "f11",
+          F12: "f12",
+        };
+
+        function resetKbField() {
+          kbInput.value = KB_SENTINEL;
+        }
+
+        kbInput.addEventListener("keydown", function (e) {
+          var mods = [];
+          if (e.ctrlKey) mods.push("ctrl");
+          if (e.altKey) mods.push("alt");
+          if (e.shiftKey) mods.push("shift");
+          if (e.metaKey) mods.push("win");
+
+          var named = NAMED_KEYS[e.key];
+          if (named) {
+            e.preventDefault();
+            if (mods.length)
+              sendJSON({ t: "combo", keys: mods.concat([named]) });
+            else sendJSON({ t: "key", key: named });
+            return;
+          }
+          // Modifier + printable character from a physical/BT keyboard (e.g. Ctrl+S).
+          if (
+            (e.ctrlKey || e.altKey || e.metaKey) &&
+            e.key &&
+            e.key.length === 1
+          ) {
+            e.preventDefault();
+            sendJSON({ t: "combo", keys: mods.concat([e.key.toLowerCase()]) });
+            resetKbField();
+            return;
+          }
+          // Otherwise (plain characters, or Android's keyCode 229 composing events)
+          // fall through and let the 'input' handler below capture the text.
+        });
+
+        kbInput.addEventListener("input", function () {
+          var v = kbInput.value;
+          if (v.length === 0) {
+            // Sentinel fully removed with nothing left: a backspace with an empty field.
+            sendJSON({ t: "key", key: "backspace" });
+            resetKbField();
+            return;
+          }
+          if (v.charAt(0) === KB_SENTINEL) {
+            var typed = v.slice(1).split(KB_SENTINEL).join("");
+            if (typed.length > 0) sendJSON({ t: "text", text: typed });
+            resetKbField();
+          } else {
+            // Sentinel is missing from the front: user backspaced over/through it
+            // (and possibly typed more). Treat as one backspace plus any remainder.
+            sendJSON({ t: "key", key: "backspace" });
+            var rest = v.split(KB_SENTINEL).join("");
+            if (rest.length > 0) sendJSON({ t: "text", text: rest });
+            resetKbField();
+          }
+        });
+
+        kbInput.addEventListener("blur", function () {
+          kbToggle.setAttribute("aria-pressed", "false");
+        });
+
+        kbToggle.addEventListener("click", function () {
+          if (document.activeElement === kbInput) {
+            kbInput.blur();
+            kbToggle.setAttribute("aria-pressed", "false");
+          } else {
+            resetKbField();
+            kbInput.focus();
+            kbToggle.setAttribute("aria-pressed", "true");
+          }
+        });
+
+        /* =========================================================================
+         * Settings panel
+         * ========================================================================= */
+        gearBtn.addEventListener("click", function () {
+          settingsPanel.classList.remove("hidden");
+        });
+        closeSettingsBtn.addEventListener("click", function () {
+          settingsPanel.classList.add("hidden");
+        });
+        settingsPanel.addEventListener("click", function (e) {
+          if (e.target === settingsPanel) settingsPanel.classList.add("hidden");
+        });
+
+        var qTimer = null;
+        function sendQLive() {
+          slidersUserTouched = true;
+          qQualityVal.textContent = qQuality.value;
+          qFpsVal.textContent = qFps.value;
+          qWidthVal.textContent = qWidth.value;
+          if (qTimer) return;
+          qTimer = setTimeout(function () {
+            qTimer = null;
+            sendJSON({
+              t: "q",
+              quality: +qQuality.value,
+              fps: +qFps.value,
+              width: +qWidth.value,
+            });
+          }, 120);
+        }
+        [qQuality, qFps, qWidth].forEach(function (el) {
+          el.addEventListener("input", sendQLive);
+        });
+        // Initialize labels.
+        qQualityVal.textContent = qQuality.value;
+        qFpsVal.textContent = qFps.value;
+        qWidthVal.textContent = qWidth.value;
+
+        fullscreenBtn.addEventListener("click", function () {
+          if (!document.fullscreenElement) {
+            (
+              document.documentElement.requestFullscreen &&
+              document.documentElement.requestFullscreen()
+            )?.catch?.(function () {});
+          } else {
+            (document.exitFullscreen && document.exitFullscreen())?.catch?.(
+              function () {},
+            );
+          }
+        });
+
+        reconnectBtn.addEventListener("click", function () {
+          settingsPanel.classList.add("hidden");
+          forceReconnect();
+        });
+
+        forgetPinBtn.addEventListener("click", function () {
+          clearStoredPin();
+          forgetPinBtn.textContent = "PIN forgotten";
+          setTimeout(function () {
+            forgetPinBtn.textContent = "Forget PIN";
+          }, 1200);
+        });
+
+        /* =========================================================================
+         * "Install Android app" affordance — hidden inside the WebView wrapper
+         * app (identified by its UA string) and when already running as an
+         * installed standalone PWA, since neither needs the .apk link.
+         * ========================================================================= */
+        function isStandaloneDisplay() {
+          return (
+            (window.matchMedia &&
+              window.matchMedia("(display-mode: standalone)").matches) ||
+            navigator.standalone === true
+          );
+        }
+        if (installBanner) {
+          if (
+            navigator.userAgent.indexOf("MLARemoteApp") !== -1 ||
+            isStandaloneDisplay()
+          ) {
+            installBanner.classList.add("hidden");
+          }
+        }
+
+        /* =========================================================================
+         * Boot
+         * ========================================================================= */
+        fitCanvas();
+        connect();
+      })();
+    </script>
+  </body>
+</html>

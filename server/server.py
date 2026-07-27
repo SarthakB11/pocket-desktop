@@ -1,0 +1,917 @@
+#!/usr/bin/env python3
+"""
+Mobile Laptop Access - backend server.
+
+Streams the desktop over a single WebSocket connection as JPEG binary frames
+and accepts JSON control messages (mouse/keyboard/presets) to drive the
+desktop remotely from a phone browser.
+
+Wire protocol is authoritative in ../PROTOCOL.md - do not rename fields here
+without updating that document and the web client in lockstep.
+
+Runs on Windows (primary target, drives the Windows desktop via pynput) but
+stays cross-platform-friendly for local testing on Linux/X11 and macOS.
+"""
+import argparse
+import asyncio
+import contextlib
+import hmac
+import io
+import json
+import logging
+import os
+import socket
+import sys
+import threading
+import time
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import aiohttp
+from aiohttp import web
+from PIL import Image
+
+# --------------------------------------------------------------------------
+# Screen capture (mss) - required. Fail loudly with a helpful message if
+# it's missing, since there is no meaningful degraded mode without it.
+# --------------------------------------------------------------------------
+try:
+    import mss
+except ImportError:
+    print(
+        "FATAL: the 'mss' package is required for screen capture.\n"
+        "       Install dependencies with: pip install -r requirements.txt",
+        file=sys.stderr,
+    )
+    raise
+
+# --------------------------------------------------------------------------
+# Input injection (pynput) - optional. On headless boxes (e.g. CI, some
+# Linux servers with no X/Wayland session) importing pynput can raise. In
+# that case we still want to serve video, just with input as a no-op.
+# --------------------------------------------------------------------------
+PYNPUT_AVAILABLE = True
+try:
+    from pynput.mouse import Button, Controller as MouseController
+    from pynput.keyboard import Controller as KeyboardController, Key
+except Exception as _pynput_err:  # pragma: no cover - environment dependent
+    PYNPUT_AVAILABLE = False
+    Button = None
+    Key = None
+    MouseController = None
+    KeyboardController = None
+    logging.basicConfig(level=logging.INFO)
+    logging.warning(
+        "pynput unavailable (%s); input control disabled - server will "
+        "still stream video, but mouse/keyboard messages are no-ops.",
+        _pynput_err,
+    )
+
+log = logging.getLogger("mla")
+
+# Pillow resampling filter name moved between versions; support both.
+try:
+    RESAMPLE = Image.Resampling.LANCZOS
+except AttributeError:  # Pillow < 9.1
+    RESAMPLE = Image.LANCZOS
+
+
+# ==========================================================================
+# Key/button maps (protocol KEY NAMES section)
+# ==========================================================================
+if PYNPUT_AVAILABLE:
+    KEY_MAP = {
+        "enter": Key.enter,
+        "esc": Key.esc,
+        "tab": Key.tab,
+        "backspace": Key.backspace,
+        "delete": Key.delete,
+        "up": Key.up,
+        "down": Key.down,
+        "left": Key.left,
+        "right": Key.right,
+        "home": Key.home,
+        "end": Key.end,
+        "pageup": Key.page_up,
+        "pagedown": Key.page_down,
+        "space": Key.space,
+        "insert": Key.insert,
+    }
+    for _i in range(1, 13):
+        KEY_MAP[f"f{_i}"] = getattr(Key, f"f{_i}")
+
+    MODIFIER_MAP = {
+        "ctrl": Key.ctrl,
+        "alt": Key.alt,
+        "shift": Key.shift,
+        "win": Key.cmd,
+    }
+
+    BUTTON_MAP = {
+        "left": Button.left,
+        "right": Button.right,
+        "middle": Button.middle,
+    }
+else:
+    KEY_MAP = {}
+    MODIFIER_MAP = {}
+    BUTTON_MAP = {}
+
+
+# ==========================================================================
+# Config / client bookkeeping
+# ==========================================================================
+@dataclass
+class Config:
+    host: str
+    port: int
+    pin: Optional[str]
+    quality: int
+    fps: int
+    width: int
+    monitor: int
+    chrome: str
+    terminal: str
+    claude: str
+
+
+@dataclass(eq=False)
+class ClientRecord:
+    ws: web.WebSocketResponse
+    lock: asyncio.Lock
+    authed: bool
+    peer: str = "?"
+    preauth_count: int = 0  # pre-auth message counter, see FIX S5
+
+
+class State:
+    """Single container for all runtime-mutable server state.
+
+    Everything here gets reassigned continuously (every capture frame,
+    every control message). Keeping it as attributes on one plain object
+    instead of individual app[key] entries avoids aiohttp 3.14's
+    "Changing state of started or joined application is deprecated"
+    warning, which fires on every `app[key] = value` performed after the
+    Application has started - mutating an object's attributes is not
+    affected by that warning. Constructed once in build_app, before
+    web.run_app starts the app.
+    """
+
+    def __init__(self, cfg: Config):
+        self.clients = set()
+        self.stop_event = asyncio.Event()
+        self.screen_dims = (0, 0)    # physical screen (w, h), filled in on first grab
+        self.stream_dims = (0, 0)   # encoded stream (w, h) after downscale
+        self.stream_info = None     # last broadcast {"t":"info", ...}
+        self.target_width = cfg.width
+        self.quality = cfg.quality
+        self.fps = cfg.fps
+        self.last_frame = None        # last encoded JPEG, sent to newly-connected clients immediately
+        self.force_encode = False     # set True to bypass the checksum-skip on the next capture
+        self.monitor_origin = (0, 0)  # (left, top) of the captured monitor in virtual-desktop coords
+        self.preset_lock = asyncio.Lock()  # serializes presets against the shared pynput controller
+        self.auth_fails = {}          # per-IP brute-force throttle state, see handle_auth
+        self.capture_task = None
+
+
+# ==========================================================================
+# Input controller - wraps pynput, no-ops cleanly if unavailable.
+# ==========================================================================
+class InputController:
+    def __init__(self):
+        self.available = PYNPUT_AVAILABLE
+        self.mouse = MouseController() if self.available else None
+        self.keyboard = KeyboardController() if self.available else None
+
+    # -- mouse -------------------------------------------------------
+    def move(self, x: float, y: float, w: int, h: int, ox: int = 0, oy: int = 0):
+        if not self.available or w <= 0 or h <= 0:
+            return
+        # ox/oy are the captured monitor's (left, top) in virtual-desktop
+        # coords - required so multi-monitor setups land taps on the right
+        # monitor instead of always the primary one at (0, 0).
+        self.mouse.position = (ox + round(x * w), oy + round(y * h))
+
+    def click(self, x: float, y: float, w: int, h: int, button: str = "left", double: bool = False, ox: int = 0, oy: int = 0):
+        if not self.available:
+            return
+        self.move(x, y, w, h, ox, oy)
+        btn = BUTTON_MAP.get(button, Button.left)
+        self.mouse.click(btn, 2 if double else 1)
+
+    def down(self, x: float, y: float, w: int, h: int, button: str = "left", ox: int = 0, oy: int = 0):
+        if not self.available:
+            return
+        self.move(x, y, w, h, ox, oy)
+        self.mouse.press(BUTTON_MAP.get(button, Button.left))
+
+    def up(self, x: float, y: float, w: int, h: int, button: str = "left", ox: int = 0, oy: int = 0):
+        if not self.available:
+            return
+        self.move(x, y, w, h, ox, oy)
+        self.mouse.release(BUTTON_MAP.get(button, Button.left))
+
+    def scroll(self, x: float, y: float, w: int, h: int, dy: int = 0, dx: int = 0, ox: int = 0, oy: int = 0):
+        if not self.available:
+            return
+        self.move(x, y, w, h, ox, oy)
+        # pynput: positive vertical arg scrolls up. Protocol says dy>0 means
+        # "scroll content down", so we negate to match.
+        self.mouse.scroll(dx, -dy)
+
+    # -- keyboard ------------------------------------------------------
+    def _tap_key(self, name: str):
+        """Press+release a named special/modifier key, or type it literally."""
+        key_obj = KEY_MAP.get(name) or MODIFIER_MAP.get(name)
+        if key_obj is not None:
+            self.keyboard.press(key_obj)
+            self.keyboard.release(key_obj)
+        elif name:
+            self.keyboard.type(name)
+
+    def key(self, name: str):
+        if not self.available:
+            return
+        self._tap_key(name)
+
+    def tap_mod(self, name: str):
+        """Tap a modifier key alone (used by presets, e.g. lone Win press)."""
+        if not self.available:
+            return
+        mod = MODIFIER_MAP.get(name)
+        if mod is None:
+            return
+        self.keyboard.press(mod)
+        self.keyboard.release(mod)
+
+    def combo(self, keys):
+        if not self.available or not keys:
+            return
+        *mods, final = keys
+        mod_keys = [MODIFIER_MAP[m] for m in mods if m in MODIFIER_MAP]
+        # Track only the modifiers we actually managed to press, so a raise
+        # partway through a press (or from _tap_key) never leaves an
+        # unreleased modifier stuck down - a stuck Ctrl/Alt/Win corrupts
+        # every subsequent keystroke until the user notices and taps it
+        # again manually.
+        pressed = []
+        try:
+            for mk in mod_keys:
+                self.keyboard.press(mk)
+                pressed.append(mk)
+            self._tap_key(final)
+        finally:
+            for mk in reversed(pressed):
+                self.keyboard.release(mk)
+
+    def text(self, s: str):
+        if not self.available or not s:
+            return
+        self.keyboard.type(s)
+
+
+# ==========================================================================
+# Presets - server-side macros. Small sleeps give the OS/app time to react.
+# ==========================================================================
+PRESET_DELAY = 0.12
+PRESET_LAUNCH_DELAY = 1.2  # extra settle time for a fresh terminal window
+
+
+async def run_preset(ctl: InputController, cfg: Config, preset_id: str):
+    d = PRESET_DELAY
+    if preset_id in ("start", "search"):
+        ctl.tap_mod("win")
+    elif preset_id == "file_explorer":
+        ctl.combo(["win", "e"])
+    elif preset_id == "chrome":
+        ctl.tap_mod("win")
+        await asyncio.sleep(d)
+        ctl.text(cfg.chrome)
+        await asyncio.sleep(d)
+        ctl.key("enter")
+    elif preset_id == "terminal":
+        ctl.tap_mod("win")
+        await asyncio.sleep(d)
+        ctl.text(cfg.terminal)
+        await asyncio.sleep(d)
+        ctl.key("enter")
+    elif preset_id == "claude":
+        ctl.tap_mod("win")
+        await asyncio.sleep(d)
+        ctl.text(cfg.terminal)
+        await asyncio.sleep(d)
+        ctl.key("enter")
+        await asyncio.sleep(PRESET_LAUNCH_DELAY)
+        ctl.text(cfg.claude)
+        await asyncio.sleep(d)
+        ctl.key("enter")
+    elif preset_id == "switch":
+        ctl.combo(["alt", "tab"])
+    elif preset_id == "task_view":
+        ctl.combo(["win", "tab"])
+    elif preset_id == "show_desktop":
+        ctl.combo(["win", "d"])
+    elif preset_id == "close_window":
+        ctl.combo(["alt", "f4"])
+    elif preset_id == "copy":
+        ctl.combo(["ctrl", "c"])
+    elif preset_id == "paste":
+        ctl.combo(["ctrl", "v"])
+    else:
+        raise ValueError(f"unknown preset id: {preset_id!r}")
+
+
+async def run_preset_safe(app: web.Application, preset_id: str):
+    """Fire-and-forget wrapper so a slow/broken preset never blocks the
+    connection's receive loop or takes down the process.
+
+    Presets share one pynput keyboard controller with no queuing: two
+    presets running concurrently (e.g. a double-tap on the "claude" button)
+    would interleave their keystrokes and corrupt what gets typed/launched.
+    Rather than queue the second one (which could fire a stale preset late),
+    we just drop it - a double-tap becomes a no-op instead of corruption.
+    """
+    lock: asyncio.Lock = app["state"].preset_lock
+    if lock.locked():
+        log.debug("preset %r dropped: another preset is already running", preset_id)
+        return
+    async with lock:
+        try:
+            await run_preset(app["ctl"], app["cfg"], preset_id)
+        except Exception:
+            log.exception("preset %r failed", preset_id)
+
+
+# ==========================================================================
+# Screen capture (runs blocking mss calls in the default thread-pool executor)
+# ==========================================================================
+_thread_local = threading.local()
+
+
+def _get_sct():
+    sct = getattr(_thread_local, "sct", None)
+    if sct is None:
+        # mss.mss() is deprecated in mss 10.x in favor of mss.MSS; prefer the
+        # new class when available while staying compatible with older mss
+        # releases that only have the mss() factory function.
+        sct = (getattr(mss, "MSS", None) or mss.mss)()
+        _thread_local.sct = sct
+    return sct
+
+
+def _grab_frame(monitor_idx: int):
+    """Blocking: grab the current frame for the configured monitor. Runs in
+    a worker thread; each thread keeps its own mss instance (not thread-safe
+    to share across threads). Returns (shot, monitor_dict, checksum) - the
+    monitor dict carries "left"/"top", needed to map input coords into
+    virtual-desktop space on multi-monitor setups. The checksum (adler32 of
+    the raw frame bytes) is computed here too, off the event loop, since it's
+    an ~8MB scan every capture and would otherwise block the loop thread."""
+    sct = _get_sct()
+    monitors = sct.monitors
+    idx = monitor_idx if 0 <= monitor_idx < len(monitors) else 1
+    shot = sct.grab(monitors[idx])
+    checksum = zlib.adler32(shot.raw)
+    return shot, monitors[idx], checksum
+
+
+def _encode_jpeg(raw: bytes, screen_w: int, screen_h: int, target_width: int, quality: int):
+    """Blocking: BGRA -> RGB, downscale-only to target_width, JPEG-encode.
+    Returns (jpeg_bytes, stream_w, stream_h)."""
+    img = Image.frombytes("RGBA", (screen_w, screen_h), raw, "raw", "BGRA")
+    img = img.convert("RGB")
+    scale = 1.0
+    if screen_w > 0 and target_width and target_width < screen_w:
+        scale = target_width / float(screen_w)
+    if scale < 1.0:
+        stream_w = max(1, round(screen_w * scale))
+        stream_h = max(1, round(screen_h * scale))
+        img = img.resize((stream_w, stream_h), RESAMPLE)
+    else:
+        stream_w, stream_h = screen_w, screen_h
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue(), stream_w, stream_h
+
+
+async def capture_loop(app: web.Application):
+    """Single background task: grab -> (maybe) encode -> broadcast, forever."""
+    loop = asyncio.get_event_loop()
+    state: State = app["state"]
+    stop_event: asyncio.Event = state.stop_event
+    last_checksum = None
+
+    while not stop_event.is_set():
+        if not any(c.authed for c in state.clients):
+            # Nobody to stream to - idle instead of burning CPU capturing/encoding.
+            # Reset last_checksum so the next connect gets a fresh frame right away.
+            last_checksum = None
+            await asyncio.sleep(0.3)
+            continue
+
+        t0 = loop.time()
+        try:
+            shot, mon, checksum = await loop.run_in_executor(None, _grab_frame, app["cfg"].monitor)
+        except Exception:
+            log.exception("screen capture failed; retrying in 1s")
+            await asyncio.sleep(1.0)
+            continue
+
+        # Everything below (encode + broadcast) is wrapped too: on
+        # sleep/resume or a resolution change mid-grab, Image.frombytes can
+        # raise (e.g. buffer size no longer matches screen_w/h) and we must
+        # not let that propagate out of the loop - that would silently kill
+        # the capture task forever and freeze the stream for every client.
+        try:
+            state.monitor_origin = (mon["left"], mon["top"])
+            screen_w, screen_h = shot.size
+            raw = shot.raw
+            dims_changed = state.screen_dims != (screen_w, screen_h)
+            if dims_changed:
+                state.screen_dims = (screen_w, screen_h)
+
+            force = state.force_encode
+            if checksum == last_checksum and not dims_changed and not force:
+                # Nothing changed on screen - idle longer to save CPU/bandwidth.
+                idle_sleep = max(0.25, 2.0 / max(state.fps, 1))
+                await asyncio.sleep(idle_sleep)
+                continue
+            state.force_encode = False
+            last_checksum = checksum
+
+            target_width = state.target_width
+            quality = state.quality
+            jpeg_bytes, stream_w, stream_h = await loop.run_in_executor(
+                None, _encode_jpeg, raw, screen_w, screen_h, target_width, quality
+            )
+            state.last_frame = jpeg_bytes
+
+            info_changed = dims_changed or state.stream_dims != (stream_w, stream_h)
+            state.stream_dims = (stream_w, stream_h)
+            if info_changed or state.stream_info is None:
+                info = {
+                    "t": "info", "w": screen_w, "h": screen_h, "sw": stream_w, "sh": stream_h,
+                    # Live stream settings so a newly-connected/reconnecting client can
+                    # sync its quality/fps/width sliders to what the server is actually doing.
+                    "q": {"quality": state.quality, "fps": state.fps, "width": state.target_width},
+                }
+                state.stream_info = info
+                await broadcast_json(app, info)
+
+            await broadcast_bytes(app, jpeg_bytes)
+        except Exception:
+            log.exception("capture loop iteration failed; skipping this frame")
+            await asyncio.sleep(0.05)
+            continue
+
+        elapsed = loop.time() - t0
+        target_dt = 1.0 / max(state.fps, 1)
+        await asyncio.sleep(max(0.0, target_dt - elapsed))
+
+
+# ==========================================================================
+# Safe send helpers - every ws.send_* call goes through the connection's
+# lock so the broadcast task and this connection's own replies never
+# interleave writes on the same socket.
+# ==========================================================================
+async def safe_send_json(client: ClientRecord, obj: dict):
+    try:
+        async with client.lock:
+            if not client.ws.closed:
+                await client.ws.send_json(obj)
+    except (ConnectionResetError, asyncio.CancelledError):
+        raise
+    except Exception:
+        log.debug("send_json failed for %s", client.peer, exc_info=True)
+
+
+async def safe_send_bytes(client: ClientRecord, data: bytes):
+    try:
+        async with client.lock:
+            if not client.ws.closed:
+                await client.ws.send_bytes(data)
+    except (ConnectionResetError, asyncio.CancelledError):
+        raise
+    except Exception:
+        log.debug("send_bytes failed for %s", client.peer, exc_info=True)
+
+
+async def safe_close(client: ClientRecord):
+    try:
+        async with client.lock:
+            if not client.ws.closed:
+                await client.ws.close()
+    except Exception:
+        log.debug("close failed for %s", client.peer, exc_info=True)
+
+
+async def broadcast_json(app: web.Application, obj: dict):
+    for c in list(app["state"].clients):
+        if c.authed:
+            await safe_send_json(c, obj)
+
+
+async def broadcast_bytes(app: web.Application, data: bytes):
+    for c in list(app["state"].clients):
+        if c.authed:
+            await safe_send_bytes(c, data)
+
+
+# ==========================================================================
+# Stream parameter updates ({"t":"q", ...})
+# ==========================================================================
+def update_stream_params(app: web.Application, msg: dict):
+    state: State = app["state"]
+    if msg.get("width"):
+        state.target_width = max(160, min(3840, int(msg["width"])))
+    if msg.get("quality"):
+        state.quality = max(1, min(95, int(msg["quality"])))
+    if msg.get("fps"):
+        state.fps = max(1, min(30, int(msg["fps"])))
+    # Force the next capture to re-encode even if the checksum is unchanged,
+    # so a quality/width/fps change takes effect immediately on a static screen.
+    state.force_encode = True
+
+
+# ==========================================================================
+# WebSocket message handling
+# ==========================================================================
+def _auth_ip_key(peer: str) -> str:
+    """Best-effort strip of a ':<port>' suffix from a peer string for use as
+    an auth-throttle bucket key. IPv6 addresses have multiple colons, so only
+    strip when there's exactly one (an IPv4 host:port pair) - anything else
+    (bare IPv4, IPv6, "?") is used as-is."""
+    if peer.count(":") == 1:
+        host, _, _ = peer.partition(":")
+        return host
+    return peer
+
+
+async def handle_auth(app: web.Application, client: ClientRecord, msg: dict):
+    cfg: Config = app["cfg"]
+    state: State = app["state"]
+    if not cfg.pin:
+        # No PIN configured: any auth message is a no-op ok.
+        client.authed = True
+        await safe_send_json(client, {"t": "auth_ok"})
+        return
+
+    fails: dict = state.auth_fails
+    ip = _auth_ip_key(client.peer)
+    now = time.monotonic()
+    entry = fails.get(ip)
+    if entry and now < entry["until"]:
+        # Still locked out from too many recent failures - don't even bother
+        # checking the PIN.
+        await safe_send_json(client, {"t": "auth_fail"})
+        await safe_close(client)
+        return
+
+    # Constant-time compare: `==` on strings short-circuits on the first
+    # mismatched character, which leaks how many leading digits were correct
+    # via response timing over enough attempts. hmac.compare_digest doesn't.
+    if hmac.compare_digest(str(msg.get("pin", "")), cfg.pin):
+        fails.pop(ip, None)
+        client.authed = True
+        await safe_send_json(client, {"t": "auth_ok"})
+        if state.stream_info:
+            await safe_send_json(client, state.stream_info)
+        if state.last_frame:
+            await safe_send_bytes(client, state.last_frame)
+    else:
+        count = entry["count"] + 1 if entry else 1
+        until = entry["until"] if entry else 0.0
+        if count >= 5:
+            # Lock this IP out for 30s after 5 straight failures.
+            until = now + 30.0
+        fails[ip] = {"count": count, "until": until}
+        # Small growing delay before replying - turns a 4-digit PIN brute
+        # force from "seconds" into "impractical" even before the lockout
+        # kicks in.
+        await asyncio.sleep(min(2.0, 0.3 * count))
+        await safe_send_json(client, {"t": "auth_fail"})
+        await safe_close(client)
+
+
+async def handle_text_message(app: web.Application, client: ClientRecord, raw: str):
+    ctl: InputController = app["ctl"]
+
+    try:
+        msg = json.loads(raw)
+    except (ValueError, TypeError):
+        await safe_send_json(client, {"t": "error", "msg": "invalid json"})
+        return
+
+    t = msg.get("t")
+
+    if t == "auth":
+        await handle_auth(app, client, msg)
+        return
+
+    if not client.authed:
+        # Ignore all input until a valid auth message arrives, but cap how
+        # many messages an unauthenticated peer gets to send us - otherwise
+        # they can stream junk at us indefinitely pre-auth with no limit.
+        client.preauth_count += 1
+        if client.preauth_count > 20:
+            log.warning("closing %s: too many pre-auth messages", client.peer)
+            await safe_close(client)
+        return
+
+    state: State = app["state"]
+    sw, sh = state.screen_dims  # physical screen dims for coordinate mapping
+    ox, oy = state.monitor_origin  # captured monitor's origin in virtual-desktop coords
+
+    if t == "move":
+        ctl.move(float(msg.get("x", 0)), float(msg.get("y", 0)), sw, sh, ox=ox, oy=oy)
+    elif t == "click":
+        ctl.click(
+            float(msg.get("x", 0)), float(msg.get("y", 0)), sw, sh,
+            msg.get("button", "left"), bool(msg.get("double", False)), ox=ox, oy=oy,
+        )
+    elif t == "down":
+        ctl.down(float(msg.get("x", 0)), float(msg.get("y", 0)), sw, sh, msg.get("button", "left"), ox=ox, oy=oy)
+    elif t == "up":
+        ctl.up(float(msg.get("x", 0)), float(msg.get("y", 0)), sw, sh, msg.get("button", "left"), ox=ox, oy=oy)
+    elif t == "scroll":
+        ctl.scroll(
+            float(msg.get("x", 0.5)), float(msg.get("y", 0.5)), sw, sh,
+            int(msg.get("dy", 0)), int(msg.get("dx", 0)), ox=ox, oy=oy,
+        )
+    elif t == "key":
+        ctl.key(str(msg.get("key", "")))
+    elif t == "combo":
+        ctl.combo(list(msg.get("keys", [])))
+    elif t == "text":
+        ctl.text(str(msg.get("text", "")))
+    elif t == "preset":
+        # Run as a background task: presets contain sleeps and must not
+        # block this connection's receive loop.
+        asyncio.create_task(run_preset_safe(app, str(msg.get("id", ""))))
+    elif t == "q":
+        update_stream_params(app, msg)
+    elif t == "ping":
+        await safe_send_json(client, {"t": "pong"})
+    else:
+        await safe_send_json(client, {"t": "error", "msg": f"unknown message type: {t!r}"})
+
+
+async def ws_handler(request: web.Request):
+    # Control messages are tiny JSON; 64KiB is generous headroom while still
+    # blocking someone from flooding us with multi-MB "frames" pretending to
+    # be control text.
+    ws = web.WebSocketResponse(heartbeat=30, max_msg_size=64 * 1024)
+    await ws.prepare(request)
+
+    app = request.app
+    cfg: Config = app["cfg"]
+    state: State = app["state"]
+    client = ClientRecord(
+        ws=ws,
+        lock=asyncio.Lock(),
+        authed=not bool(cfg.pin),
+        peer=str(request.remote or "?"),
+    )
+    state.clients.add(client)
+    log.info("client connected: %s (auth required: %s)", client.peer, bool(cfg.pin))
+
+    try:
+        if cfg.pin:
+            await safe_send_json(client, {"t": "auth_required"})
+        if client.authed:
+            if state.stream_info:
+                await safe_send_json(client, state.stream_info)
+            if state.last_frame:
+                await safe_send_bytes(client, state.last_frame)
+
+        async for wmsg in ws:
+            if wmsg.type == aiohttp.WSMsgType.TEXT:
+                try:
+                    await handle_text_message(app, client, wmsg.data)
+                except Exception as e:
+                    # Never let one bad message kill the connection.
+                    log.exception("error handling message from %s", client.peer)
+                    await safe_send_json(client, {"t": "error", "msg": str(e)})
+            elif wmsg.type == aiohttp.WSMsgType.ERROR:
+                log.warning("ws error from %s: %s", client.peer, ws.exception())
+            # BINARY frames are not part of the client->server protocol; ignore.
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("ws handler crashed for %s", client.peer)
+    finally:
+        state.clients.discard(client)
+        log.info("client disconnected: %s", client.peer)
+
+    return ws
+
+
+# ==========================================================================
+# Static file serving
+# ==========================================================================
+async def _serve_file(request: web.Request, filename: str, content_type: str):
+    web_dir: Path = request.app["web_dir"]
+    path = web_dir / filename
+    if not path.is_file():
+        raise web.HTTPNotFound(text=f"{filename} not found")
+    data = path.read_bytes()
+    return web.Response(body=data, content_type=content_type)
+
+
+async def handle_index(request: web.Request):
+    return await _serve_file(request, "index.html", "text/html")
+
+
+async def handle_manifest(request: web.Request):
+    return await _serve_file(request, "manifest.webmanifest", "application/manifest+json")
+
+
+async def handle_sw(request: web.Request):
+    return await _serve_file(request, "sw.js", "application/javascript")
+
+
+async def handle_icon(request: web.Request):
+    return await _serve_file(request, "icon.svg", "image/svg+xml")
+
+
+async def handle_apk(request: web.Request):
+    """Serve the built Android APK for on-phone install. May not exist yet
+    (app not built) - 404 gracefully like the other explicit routes."""
+    web_dir: Path = request.app["web_dir"]
+    path = web_dir / "app.apk"
+    if not path.is_file():
+        raise web.HTTPNotFound(text="app.apk not found")
+    data = path.read_bytes()
+    return web.Response(
+        body=data,
+        content_type="application/vnd.android.package-archive",
+        headers={"Content-Disposition": 'attachment; filename="LaptopRemote.apk"'},
+    )
+
+
+# ==========================================================================
+# App wiring
+# ==========================================================================
+def _start_capture_task(app: web.Application):
+    task = asyncio.get_event_loop().create_task(capture_loop(app))
+    task.add_done_callback(lambda t: _on_capture_task_done(app, t))
+    app["state"].capture_task = task
+    return task
+
+
+def _on_capture_task_done(app: web.Application, task: "asyncio.Task"):
+    """Supervisor: capture_loop should run forever until stop_event is set.
+    If it ever exits early with an exception (a bug we didn't anticipate
+    slipping past the try/except inside the loop), log it and respawn the
+    task rather than leaving the stream permanently frozen. Cancellation
+    (normal shutdown) is left alone. The 1s call_later delay guards against
+    a tight crash-respawn-crash loop pegging a CPU core."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is None:
+        return
+    if app["state"].stop_event.is_set():
+        return
+    log.exception("capture_loop died unexpectedly; restarting in 1s", exc_info=exc)
+    asyncio.get_event_loop().call_later(1.0, _start_capture_task, app)
+
+
+async def on_startup(app: web.Application):
+    _start_capture_task(app)
+
+
+async def on_cleanup(app: web.Application):
+    state: State = app["state"]
+    state.stop_event.set()
+    task = state.capture_task
+    if task:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+def build_app(cfg: Config, ctl: InputController) -> web.Application:
+    app = web.Application()
+    app["cfg"] = cfg
+    app["ctl"] = ctl
+    # All runtime-mutable state lives on this one object (see State), not as
+    # individual app[...] keys - reassigning app[...] after the Application
+    # has started triggers aiohttp 3.14's deprecation warning, while mutating
+    # an object's attributes does not. app["cfg"]/app["ctl"]/app["web_dir"]
+    # are set once here before startup and only ever read afterward, so they
+    # stay as app keys.
+    app["state"] = State(cfg)
+
+    web_dir = Path(__file__).resolve().parent.parent / "web"
+    app["web_dir"] = web_dir
+
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/manifest.webmanifest", handle_manifest)
+    app.router.add_get("/sw.js", handle_sw)
+    app.router.add_get("/icon.svg", handle_icon)
+    app.router.add_get("/app.apk", handle_apk)
+    app.router.add_get("/ws", ws_handler)
+    if web_dir.is_dir():
+        # Fallback static route for any other assets (css/js/images) the web
+        # client ships. Registered last so the explicit routes above win.
+        app.router.add_static("/", web_dir, show_index=False)
+
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    return app
+
+
+# ==========================================================================
+# CLI / bootstrap
+# ==========================================================================
+def parse_args():
+    p = argparse.ArgumentParser(description="Mobile Laptop Access - remote desktop server")
+    p.add_argument("--host", default="0.0.0.0", help="bind address (default 0.0.0.0)")
+    p.add_argument("--port", type=int, default=8765, help="bind port (default 8765)")
+    p.add_argument("--pin", default=None, help="require this PIN before streaming (default: env ACCESS_PIN, or none)")
+    p.add_argument("--quality", type=int, default=70, help="JPEG quality 1-95 (default 70)")
+    p.add_argument("--fps", type=int, default=15, help="target frames per second, 1-30 (default 15)")
+    p.add_argument("--width", type=int, default=1280, help="max stream width in px; downscale only, never upscale (default 1280)")
+    p.add_argument("--monitor", type=int, default=1, help="mss monitor index to capture (default 1)")
+    p.add_argument("--chrome", default="chrome", help="app name typed to launch Chrome via the Start menu")
+    p.add_argument("--terminal", default="wt", help="app name typed to launch a terminal via the Start menu")
+    p.add_argument("--claude", default="claude", help="command typed inside the terminal to launch Claude")
+    return p.parse_args()
+
+
+def get_lan_ip() -> str:
+    """Best-effort LAN IP for the "open this on your phone" hint. Doesn't
+    actually send any traffic (UDP connect just picks a local route)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def print_banner(cfg: Config):
+    lan_ip = get_lan_ip()
+    lines = [
+        "=" * 62,
+        " Mobile Laptop Access - server starting",
+        "=" * 62,
+        f" Port:          {cfg.port}",
+        f" PIN required:  {'yes' if cfg.pin else 'no'}",
+        f" Monitor index: {cfg.monitor}    Stream width: {cfg.width}px    "
+        f"FPS: {cfg.fps}    Quality: {cfg.quality}",
+        f" Input control: {'enabled' if PYNPUT_AVAILABLE else 'DISABLED (pynput unavailable)'}",
+        "",
+        f" Open on your phone:  http://{lan_ip}:{cfg.port}",
+        f" Local:               http://127.0.0.1:{cfg.port}",
+    ]
+    if not cfg.pin:
+        lines.append(" !! WARNING: NO PIN SET - anyone on this network can fully control")
+        lines.append(" !!          this computer. Restart with --pin <code> to secure it.")
+    lines.append("=" * 62)
+    print("\n".join(lines))
+
+
+def main():
+    args = parse_args()
+
+    pin = args.pin if args.pin is not None else os.environ.get("ACCESS_PIN")
+    pin = pin or None  # normalize "" to None
+
+    cfg = Config(
+        host=args.host,
+        port=args.port,
+        pin=pin,
+        quality=max(1, min(95, args.quality)),
+        fps=max(1, min(30, args.fps)),
+        width=max(160, args.width),
+        monitor=args.monitor,
+        chrome=args.chrome,
+        terminal=args.terminal,
+        claude=args.claude,
+    )
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    if not PYNPUT_AVAILABLE:
+        log.warning("pynput unavailable - input will be a no-op; video streaming still works")
+
+    ctl = InputController()
+    app = build_app(cfg, ctl)
+
+    print_banner(cfg)
+
+    try:
+        web.run_app(app, host=cfg.host, port=cfg.port, print=None)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        print("\nShutting down. Bye!")
+
+
+if __name__ == "__main__":
+    main()
