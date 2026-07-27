@@ -1,5 +1,7 @@
 # pocket-desktop
 
+![pocket-desktop: your desktop, in your pocket](docs/assets/hero.gif)
+
 **Control your computer from your phone.**
 
 pocket-desktop is a from-scratch remote-desktop system: a Python server on a Windows laptop
@@ -27,10 +29,25 @@ This is not a polished product. It is a codebase meant to be _read_.
 - An installable PWA (Add to Home Screen) and a tiny native Android wrapper app
 - Works over your LAN, or remotely over Tailscale with no port-forwarding
 
-## Demo / what it looks like
+## Demo
 
-No screenshots are checked into the repo yet — **screenshots/GIFs are a welcome contribution**.
-Here's a layout sketch of the phone UI (not a real screenshot):
+![pocket-desktop demo: launching apps, typing a prompt, and watching Claude Code from a phone](docs/assets/demo.gif)
+
+The phone in landscape: tapping the **Files** and **Chrome** presets, launching **Claude Code**,
+typing a two-line prompt using the **Ctrl+J** palette button, hiding the controls for a full-bleed
+view while the reply streams in, then **pinch-zooming** to read the terminal.
+
+**How this was recorded, honestly:** the UI is the real `web/index.html`, driven by real touch
+events in a headless browser, speaking the real wire protocol — the message counts are asserted
+during recording (`preset`, `text`, `combo`, `key`). The _desktop being controlled_ is simulated
+([`tools/demo_server.py`](tools/demo_server.py)) rather than a real Windows machine, because the
+recording runs headless in CI-like conditions. Everything you see the client do, it really does.
+Reproduce it yourself with `python3 tools/record_demo.py`.
+
+A higher-quality MP4 is at [`docs/assets/demo.mp4`](docs/assets/demo.mp4).
+**Real screenshots and GIFs from actual hardware are a very welcome contribution.**
+
+The UI, laid out:
 
 ```
 ┌─────────────────────────────────────────────┐
@@ -76,6 +93,8 @@ Here's a layout sketch of the phone UI (not a real screenshot):
 | `android/`                             | Kotlin WebView wrapper app (plain `Activity`, no AppCompat/Material)           | `MainActivity.kt` 211 lines, APK ~788 KB |
 | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | Authoritative wire protocol spec — server and client must both match it        | —                                        |
 | `start.ps1` / `start.bat`              | Launchers (PowerShell preferred, cmd fallback)                                 | —                                        |
+| `tools/`                               | Media generators: the hero animation, the simulated desktop, the demo recorder | 3 scripts                                |
+| `docs/`                                | Architecture deep dive, protocol spec, and the README media                    | —                                        |
 
 Total web payload (client + service worker + manifest + icon): **~72 KB**, zero external
 frameworks or CDN assets.
