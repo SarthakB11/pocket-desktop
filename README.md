@@ -38,11 +38,9 @@ typing a two-line prompt using the **Ctrl+J** palette button, hiding the control
 view while the reply streams in, then **pinch-zooming** to read the terminal.
 
 **How this was recorded, honestly:** the UI is the real `web/index.html`, driven by real touch
-events in a headless browser, speaking the real wire protocol — the message counts are asserted
-during recording (`preset`, `text`, `combo`, `key`). The _desktop being controlled_ is simulated
-([`tools/demo_server.py`](tools/demo_server.py)) rather than a real Windows machine, because the
-recording runs headless in CI-like conditions. Everything you see the client do, it really does.
-Reproduce it yourself with `python3 tools/record_demo.py`.
+events in a headless browser, speaking the real wire protocol. The _desktop being controlled_ is
+simulated rather than a real Windows machine, because the recording was made headlessly.
+Everything you see the client do, it really does.
 
 A higher-quality MP4 is at [`docs/assets/demo.mp4`](docs/assets/demo.mp4).
 **Real screenshots and GIFs from actual hardware are a very welcome contribution.**
@@ -93,7 +91,6 @@ The UI, laid out:
 | `android/`                             | Kotlin WebView wrapper app (plain `Activity`, no AppCompat/Material)           | `MainActivity.kt` 211 lines, APK ~788 KB |
 | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | Authoritative wire protocol spec — server and client must both match it        | —                                        |
 | `start.ps1` / `start.bat`              | Launchers (PowerShell preferred, cmd fallback)                                 | —                                        |
-| `tools/`                               | Media generators: the hero animation, the simulated desktop, the demo recorder | 3 scripts                                |
 | `docs/`                                | Architecture deep dive, protocol spec, and the README media                    | —                                        |
 
 Total web payload (client + service worker + manifest + icon): **~72 KB**, zero external
