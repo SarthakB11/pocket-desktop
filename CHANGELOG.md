@@ -39,10 +39,6 @@ Initial public release.
 - Per-IP brute-force throttling: growing delay on repeated failures and a 30-second lockout after 5 failed attempts.
 - Tailscale remote-access support as the recommended path for controlling a machine off the local network.
 
-### Notes
-
-This project was built collaboratively with an AI assistant (Claude Code), with every stage put through adversarial code review. Those reviews caught real bugs, including a showstopper: a Python `@dataclass` with default `eq=True` has `__hash__` set to `None`, making instances unhashable, so adding a connected client to a `set()` raised `TypeError` on every single connection. It compiled. It did not work.
-
 ### Documentation
 
 - Hero explainer animation and a recorded demo of the client UI in the README.

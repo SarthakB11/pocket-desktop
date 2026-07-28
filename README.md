@@ -341,13 +341,3 @@ Contributions welcome, especially screenshots/GIFs of the UI in action. See [CON
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-## Acknowledgements / provenance
-
-This project was built collaboratively with an AI coding assistant (Claude Code), with every
-stage put through adversarial code review rather than accepted on the first pass. That process
-caught real bugs — including a showstopper where a Python `@dataclass` with default `eq=True`
-silently gets `__hash__` set to `None`, making instances unhashable, so adding a connected client
-to a `set()` raised `TypeError` on **every single connection**. It's a good example of why "it
-compiles" (or even "it ran once") is not the same thing as "it works" — and why the review pass
-matters as much as the code itself.
