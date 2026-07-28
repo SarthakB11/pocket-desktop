@@ -24,3 +24,7 @@ android/local.properties
 # Built APKs, except the one the server actually ships at /app.apk
 *.apk
 !web/app.apk
+
+# Local-only scripts that generated the README media. Kept on disk for
+# regenerating docs/assets/, deliberately not part of the published project.
+tools/
