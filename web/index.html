@@ -1374,11 +1374,13 @@
           var v = +localStorage.getItem(ROT_KEY);
           return v === 90 || v === 270 ? v : 0;
         })();
+        var dkRotBtn = document.getElementById("dkRot");
         var rotDeg = 0,
           vpW = window.innerWidth,
           vpH = window.innerHeight,
           layerW = vpW,
-          layerH = vpH;
+          layerH = vpH,
+          devPortrait = vpH > vpW; // device shape; only a WIDTH change re-evaluates it (a soft keyboard only shrinks the height)
         var layerListeners = [];
 
         function toLayer(cx, cy) {
@@ -1411,9 +1413,10 @@
         }
 
         function layoutLayer() {
+          if (window.innerWidth !== vpW) devPortrait = window.innerHeight > window.innerWidth;
           vpW = window.innerWidth;
           vpH = window.innerHeight;
-          var want = rotIntent && vpH > vpW ? rotIntent : 0;
+          var want = rotIntent && devPortrait ? rotIntent : 0;
           rotDeg = want;
           if (want) {
             layerW = vpH;
@@ -1433,7 +1436,9 @@
             appEl.style.height = "";
             appEl.style.transform = "";
           }
-          rotateBtn.setAttribute("aria-pressed", rotIntent ? "true" : "false");
+          rotateBtn.setAttribute("aria-pressed", want ? "true" : "false");
+          // rotating is only offered when the device itself is portrait
+          rotateBtn.style.display = dkRotBtn.style.display = devPortrait ? "" : "none";
           appEl.classList.toggle("land", layerW > layerH);
           fitCanvas();
           layerListeners.forEach(function (fn) {
