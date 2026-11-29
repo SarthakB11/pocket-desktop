@@ -150,6 +150,66 @@
       }
 
       /* ---------- immersive mode (hide chrome, stream fills viewport) ---------- */
+      /* ---------- in-page PIN entry ---------- */
+      #pinModal {
+        position: fixed;
+        inset: 0;
+        z-index: 60;
+        background: rgba(0, 0, 0, 0.6);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        touch-action: manipulation;
+      }
+      #pinModal form {
+        width: min(320px, 88%);
+        background: #12151c;
+        border: 1px solid #262c3a;
+        border-radius: 14px;
+        padding: 16px;
+      }
+      #pinModal label {
+        display: block;
+        font-size: 14px;
+        margin-bottom: 10px;
+      }
+      #pinInput {
+        width: 100%;
+        font-size: 20px;
+        letter-spacing: 4px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid #2a3140;
+        background: #0a0c10;
+        color: #e8edf5;
+        -webkit-user-select: text;
+        user-select: text;
+      }
+      #pinModal .row {
+        display: flex;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      #pinModal button {
+        flex: 1;
+        min-height: 44px;
+        border-radius: 10px;
+        border: 1px solid #2a3140;
+        background: #1b2029;
+        color: #e8edf5;
+        font-size: 14px;
+      }
+      #pinOk {
+        background: #4da3ff !important;
+        color: #06101c !important;
+        border: none !important;
+        font-weight: 600;
+      }
+      .qkbtn[aria-pressed="true"] {
+        background: #2a3346;
+        border-color: #4da3ff;
+      }
+
       /* ---------- minimap (shown only while zoomed) ---------- */
       #minimap {
         position: absolute;
@@ -694,13 +754,23 @@
           <button class="qkbtn" data-key="tab">Tab</button>
           <button class="qkbtn" data-combo="ctrl,c">Ctrl+C</button>
           <button class="qkbtn" data-combo="ctrl,v">Ctrl+V</button>
+          <button class="qkbtn" data-combo="ctrl,a">Ctrl+A</button>
+          <button class="qkbtn" data-combo="ctrl,z">Ctrl+Z</button>
+          <button class="qkbtn" data-combo="ctrl,x">Ctrl+X</button>
+          <button class="qkbtn" data-combo="ctrl,s">Ctrl+S</button>
+          <button class="qkbtn" data-mod="ctrl" aria-pressed="false" aria-label="Ctrl, sticky">Ctrl&#8226;</button>
+          <button class="qkbtn" data-mod="alt" aria-pressed="false" aria-label="Alt, sticky">Alt&#8226;</button>
+          <button class="qkbtn" data-mod="shift" aria-pressed="false" aria-label="Shift, sticky">Shift&#8226;</button>
+          <button class="qkbtn" data-mod="win" aria-pressed="false" aria-label="Windows key, sticky">Win&#8226;</button>
+          <button class="qkbtn" id="fnToggle" aria-pressed="false" aria-label="Function keys">F1-12</button>
           <div class="arrows">
-            <button class="a-up" data-key="up">&#8593;</button>
-            <button class="a-left" data-key="left">&#8592;</button>
-            <button class="a-down" data-key="down">&#8595;</button>
-            <button class="a-right" data-key="right">&#8594;</button>
+            <button class="a-up" aria-label="Up arrow" data-key="up">&#8593;</button>
+            <button class="a-left" aria-label="Left arrow" data-key="left">&#8592;</button>
+            <button class="a-down" aria-label="Down arrow" data-key="down">&#8595;</button>
+            <button class="a-right" aria-label="Right arrow" data-key="right">&#8594;</button>
           </div>
         </div>
+        <div id="fkeys" class="scrollstrip hidden"></div>
         <div id="ccPalette" class="hidden">
           <div id="ccEssential" class="scrollstrip"></div>
           <div id="ccMoreRow">
@@ -708,6 +778,16 @@
           </div>
           <div id="ccMore" class="scrollstrip hidden"></div>
         </div>
+      </div>
+      <div id="pinModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="pinLabel">
+        <form id="pinForm" autocomplete="off">
+          <label id="pinLabel" for="pinInput">Enter PIN for remote access</label>
+          <input id="pinInput" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done" />
+          <div class="row">
+            <button type="button" id="pinCancel">Cancel</button>
+            <button type="submit" id="pinOk">Unlock</button>
+          </div>
+        </form>
       </div>
       <div id="dock" role="toolbar" aria-label="Controls">
         <button id="dockToggle" aria-label="Controls" aria-expanded="false">
@@ -722,6 +802,9 @@
           <button class="dockbtn" id="dkCenter" aria-label="Recenter on cursor">&#8982;</button>
           <button class="dockbtn" id="dkMode" aria-label="Touch mode: click or pan" aria-pressed="false">Click</button>
           <button class="dockbtn" id="dkBars" aria-label="Show or hide bars" aria-pressed="false">&#9974;</button>
+          <button class="dockbtn" data-mod="ctrl" aria-label="Ctrl, sticky" aria-pressed="false">Ctrl</button>
+          <button class="dockbtn" data-mod="alt" aria-label="Alt, sticky" aria-pressed="false">Alt</button>
+          <button class="dockbtn" data-mod="shift" aria-label="Shift, sticky" aria-pressed="false">Shift</button>
           <button class="dockbtn" id="dkSet" aria-label="Settings">&#9881;</button>
         </div>
       </div>
@@ -983,6 +1066,7 @@
           };
           ws.onclose = function () {
             stopWatchdog();
+            clearMods();
             setStatus("disconnected");
             if (!opened) {
               preOpenFails++;
@@ -1061,16 +1145,44 @@
             if (document.hidden) {
               return;
             }
-            entered = window.prompt("Enter PIN for remote access:", "");
-            if (entered === null) {
-              // user cancelled - don't store/send anything, don't loop.
-              showPinRetry();
-              return;
-            }
-            setStoredPin(entered);
+            askPin();
+            return;
           }
           sendJSON({ t: "auth", pin: entered });
         }
+
+        /* In-page masked PIN entry (replaces window.prompt, which is blocked or
+         * unreliable in some WebViews). The PIN is never logged or shown. */
+        var pinModal = document.getElementById("pinModal");
+        var pinInput = document.getElementById("pinInput");
+        function askPin() {
+          if (!pinModal.classList.contains("hidden")) return;
+          pinInput.value = "";
+          pinModal.classList.remove("hidden");
+          setTimeout(function () {
+            pinInput.focus();
+          }, 50);
+        }
+        function closePin() {
+          pinInput.value = "";
+          pinModal.classList.add("hidden");
+          pinInput.blur();
+        }
+        document.getElementById("pinForm").addEventListener("submit", function (e) {
+          e.preventDefault();
+          var v = pinInput.value;
+          closePin();
+          if (!v) {
+            showPinRetry();
+            return;
+          }
+          setStoredPin(v);
+          sendJSON({ t: "auth", pin: v });
+        });
+        document.getElementById("pinCancel").addEventListener("click", function () {
+          closePin();
+          showPinRetry(); // user cancelled - store/send nothing, don't loop
+        });
 
         document.addEventListener("visibilitychange", function () {
           if (document.hidden) return;
@@ -1723,7 +1835,7 @@
           this.setAttribute("aria-pressed", kbToggle.getAttribute("aria-pressed"));
         });
         document.getElementById("dkEsc").addEventListener("click", function () {
-          sendJSON({ t: "key", key: "esc" });
+          sendKeyMods("esc");
         });
         document.getElementById("dkRot").addEventListener("click", toggleRotate);
         document.getElementById("dkFit").addEventListener("click", viewFit);
@@ -2223,6 +2335,75 @@
         /* =========================================================================
          * Preset toolbar & quick keys
          * ========================================================================= */
+        /* Sticky modifiers: tap Ctrl/Alt/Shift/Win to arm, the next key (a
+         * button, or a soft/hardware keyboard key) goes out as ONE existing
+         * "combo" message with the armed modifiers, then they disarm. Armed
+         * modifiers are also cleared on disconnect and when the page hides, so
+         * one can never be left stuck. */
+        var MOD_ORDER = ["ctrl", "alt", "shift", "win"];
+        var armedMods = {};
+        function renderMods() {
+          Array.prototype.forEach.call(
+            document.querySelectorAll("[data-mod]"),
+            function (b) {
+              b.setAttribute(
+                "aria-pressed",
+                armedMods[b.getAttribute("data-mod")] ? "true" : "false",
+              );
+            },
+          );
+        }
+        function armedList() {
+          return MOD_ORDER.filter(function (m) {
+            return armedMods[m];
+          });
+        }
+        function takeMods() {
+          var out = armedList();
+          if (out.length) {
+            armedMods = {};
+            renderMods();
+          }
+          return out;
+        }
+        function clearMods() {
+          armedMods = {};
+          renderMods();
+        }
+        Array.prototype.forEach.call(
+          document.querySelectorAll("[data-mod]"),
+          function (b) {
+            b.addEventListener("click", function () {
+              var m = b.getAttribute("data-mod");
+              armedMods[m] = !armedMods[m];
+              renderMods();
+            });
+          },
+        );
+        document.addEventListener("visibilitychange", function () {
+          if (document.hidden) clearMods();
+        });
+        /* A named key, with any armed modifiers folded into one combo. */
+        function sendKeyMods(key) {
+          var mods = takeMods();
+          if (mods.length) sendJSON({ t: "combo", keys: mods.concat([key]) });
+          else sendJSON({ t: "key", key: key });
+        }
+
+        var fkeysRow = document.getElementById("fkeys");
+        for (var fi = 1; fi <= 12; fi++) {
+          var fb = document.createElement("button");
+          fb.type = "button";
+          fb.className = "qkbtn";
+          fb.setAttribute("data-key", "f" + fi);
+          fb.textContent = "F" + fi;
+          fkeysRow.appendChild(fb);
+        }
+        document.getElementById("fnToggle").addEventListener("click", function () {
+          var show = fkeysRow.classList.toggle("hidden") === false;
+          this.setAttribute("aria-pressed", show ? "true" : "false");
+        });
+
         Array.prototype.forEach.call(
           document.querySelectorAll("[data-preset]"),
           function (btn) {
@@ -2235,7 +2416,7 @@
           document.querySelectorAll("[data-key]"),
           function (btn) {
             btn.addEventListener("click", function () {
-              sendJSON({ t: "key", key: btn.getAttribute("data-key") });
+              sendKeyMods(btn.getAttribute("data-key"));
             });
           },
         );
@@ -2245,7 +2426,9 @@
             btn.addEventListener("click", function () {
               sendJSON({
                 t: "combo",
-                keys: btn.getAttribute("data-combo").split(","),
+                keys: takeMods().concat(
+                  btn.getAttribute("data-combo").split(","),
+                ),
               });
             });
           },
@@ -2438,7 +2621,7 @@
         }
 
         kbInput.addEventListener("keydown", function (e) {
-          var mods = [];
+          var mods = armedList(); // armed here, disarmed only if a combo is sent
           if (e.ctrlKey) mods.push("ctrl");
           if (e.altKey) mods.push("alt");
           if (e.shiftKey) mods.push("shift");
@@ -2447,6 +2630,7 @@
           var named = NAMED_KEYS[e.key];
           if (named) {
             e.preventDefault();
+            clearMods();
             if (mods.length)
               sendJSON({ t: "combo", keys: mods.concat([named]) });
             else sendJSON({ t: "key", key: named });
@@ -2459,6 +2643,7 @@
             e.key.length === 1
           ) {
             e.preventDefault();
+            clearMods();
             sendJSON({ t: "combo", keys: mods.concat([e.key.toLowerCase()]) });
             resetKbField();
             return;
@@ -2477,6 +2662,11 @@
           }
           if (v.charAt(0) === KB_SENTINEL) {
             var typed = v.slice(1).split(KB_SENTINEL).join("");
+            var am = typed.length > 0 ? takeMods() : [];
+            if (am.length) {
+              sendJSON({ t: "combo", keys: am.concat([typed.charAt(0).toLowerCase()]) });
+              typed = typed.slice(1);
+            }
             if (typed.length > 0) sendJSON({ t: "text", text: typed });
             resetKbField();
           } else {
