@@ -912,9 +912,59 @@
           }
         }
 
+        /* ---- liveness ----
+         * A static desktop sends no frames, so frame silence is NOT a failure
+         * signal. Liveness is ping/pong only, and only once the server is
+         * known to be past auth (auth_ok, or the first info/frame when no PIN
+         * is set, in which case the server never sends auth_ok): the server
+         * drops pings that arrive before auth and counts them against a limit.
+         * Any received message counts as proof of life. Paused while hidden. */
+        var PING_EVERY_MS = 5000,
+          DEAD_AFTER_MS = 13000,
+          UNREACHABLE_AFTER = 3;
+        var wdTimer = null,
+          lastRx = 0,
+          preOpenFails = 0;
+
+        function stopWatchdog() {
+          if (wdTimer) clearInterval(wdTimer);
+          wdTimer = null;
+        }
+        function startWatchdog() {
+          if (wdTimer) return;
+          lastRx = performance.now();
+          wdTimer = setInterval(function () {
+            if (document.hidden) {
+              lastRx = performance.now(); // grace period after returning
+              return;
+            }
+            if (performance.now() - lastRx > DEAD_AFTER_MS) {
+              dropConnection();
+              return;
+            }
+            sendJSON({ t: "ping" });
+          }, PING_EVERY_MS);
+        }
+        /* The browser has not noticed the socket is dead (half-open): abandon it. */
+        function dropConnection() {
+          stopWatchdog();
+          var old = ws;
+          if (old) {
+            old.onopen = old.onclose = old.onerror = old.onmessage = null;
+            try {
+              old.close();
+            } catch (e) {}
+          }
+          setStatus("disconnected");
+          setHint("Connection lost. Reconnecting…");
+          scheduleReconnect();
+        }
+
         function connect() {
+          stopWatchdog();
           setStatus("connecting");
-          if (!frameEverDrawn) setHint("Connecting…");
+          if (!frameEverDrawn && preOpenFails < UNREACHABLE_AFTER)
+            setHint("Connecting…");
           authed = false;
           authRequiredSeen = false;
           try {
@@ -924,12 +974,25 @@
             return;
           }
           ws.binaryType = "blob"; // binary frames are raw JPEG bytes -> Blob -> createImageBitmap
+          var opened = false;
           ws.onopen = function () {
+            opened = true;
+            preOpenFails = 0;
             reconnectDelay = RECONNECT_BASE;
             setStatus("connected");
           };
           ws.onclose = function () {
+            stopWatchdog();
             setStatus("disconnected");
+            if (!opened) {
+              preOpenFails++;
+              if (preOpenFails >= UNREACHABLE_AFTER)
+                setHint(
+                  "Can't reach the laptop. Check you're on the same Wi-Fi or Tailscale and the server is running. Retrying…",
+                );
+            } else if (!authGateActive) {
+              setHint("Connection lost. Reconnecting…");
+            }
             if (authGateActive) return; // gated: wait for user tap on the hint to retry
             scheduleReconnect();
           };
@@ -1010,8 +1073,11 @@
         }
 
         document.addEventListener("visibilitychange", function () {
-          if (!document.hidden && !authed) {
-            forceReconnect();
+          if (document.hidden) return;
+          if (!authed && !wdTimer) forceReconnect();
+          else if (wdTimer) {
+            lastRx = performance.now();
+            sendJSON({ t: "ping" }); // prompt a fresh pong right after resume
           }
         });
 
@@ -1019,6 +1085,7 @@
          * Message handling: text (JSON control) vs binary (JPEG frame)
          * ========================================================================= */
         function onMessage(evt) {
+          lastRx = performance.now();
           if (typeof evt.data === "string") {
             var msg;
             try {
@@ -1054,6 +1121,7 @@
         function handleControlMessage(msg) {
           switch (msg.t) {
             case "info":
+              startWatchdog(); // only sent to authenticated clients
               streamInfo = msg;
               layoutCanvas();
               if (!infoSeen) {
@@ -1066,6 +1134,7 @@
               break;
             case "auth_ok":
               authed = true;
+              startWatchdog();
               authFailCount = 0;
               if (!frameEverDrawn) setHint("Waiting for stream…");
               break;
@@ -1097,6 +1166,7 @@
           lastDrawnSeq = -1;
 
         function handleFrame(blob) {
+          startWatchdog();
           frameEverDrawn = true;
           setHint(null);
           lastFrameKB = blob.size / 1024;
