@@ -150,27 +150,65 @@
       }
 
       /* ---------- immersive mode (hide chrome, stream fills viewport) ---------- */
-      #immersiveRestore {
+      /* ---------- floating control dock ----------
+         Draggable translucent control, position:fixed inside the (possibly
+         rotated) #app layer, so it overlays #stage and never changes its size.
+         The legacy top bar and bottom toolbar are KEPT in normal mode; in
+         immersive mode they are hidden and the dock is the only chrome (its
+         "bars" button brings them back). ---------- */
+      #dock {
         position: fixed;
-        top: calc(env(safe-area-inset-top) + 8px);
-        right: calc(env(safe-area-inset-right) + 8px);
-        z-index: 45; /* above canvas/chrome, below the #settings overlay (50) */
-        width: 38px;
-        height: 38px;
-        border-radius: 50%;
-        background: rgba(18, 21, 28, 0.55);
-        border: 1px solid rgba(255, 255, 255, 0.18);
+        left: 0;
+        top: 0;
+        z-index: 40; /* above canvas/minimap, below #settings (50) */
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 6px;
+        touch-action: none;
+      }
+      #dockToggle,
+      .dockbtn {
+        width: 46px;
+        height: 46px;
+        border-radius: 12px;
+        background: rgba(18, 21, 28, 0.72);
+        border: 1px solid rgba(255, 255, 255, 0.2);
         color: #e8edf5;
-        font-size: 16px;
+        font-size: 18px;
         display: flex;
         align-items: center;
         justify-content: center;
         backdrop-filter: blur(4px);
         -webkit-backdrop-filter: blur(4px);
-        pointer-events: auto;
+        padding: 0;
       }
-      #immersiveRestore:active {
-        background: rgba(77, 163, 255, 0.35);
+      #dockToggle {
+        border-radius: 50%;
+        opacity: 0.6;
+        touch-action: none;
+      }
+      #dock.open #dockToggle {
+        opacity: 1;
+        border-color: #4da3ff;
+      }
+      #dockPanel {
+        display: grid;
+        grid-template-columns: repeat(4, 46px);
+        gap: 5px;
+        padding: 6px;
+        border-radius: 14px;
+        background: rgba(10, 12, 16, 0.6);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+      }
+      .dockbtn:active,
+      .dockbtn[aria-pressed="true"] {
+        background: rgba(42, 51, 70, 0.9);
+        border-color: #4da3ff;
+      }
+      .dockbtn {
+        font-size: 14px;
+        font-weight: 600;
       }
 
       /* ---------- stream stage ---------- */
@@ -539,6 +577,7 @@
           id="ccToggle"
           class="iconbtn"
           aria-pressed="false"
+          aria-label="Claude Code shortcuts"
           title="Claude Code shortcuts"
         >
           &#955; CC
@@ -546,6 +585,7 @@
         <button
           id="zoomResetBtn"
           class="iconbtn"
+          aria-label="Reset zoom"
           title="Reset zoom"
           style="display: none"
         >
@@ -564,6 +604,7 @@
           id="kbToggle"
           class="iconbtn"
           aria-pressed="false"
+          aria-label="Keyboard"
           title="Keyboard"
         >
           &#9000;
@@ -572,19 +613,17 @@
           id="immersiveBtn"
           class="iconbtn"
           aria-pressed="false"
+          aria-label="Hide bars, dock only"
           title="Hide controls"
         >
           &#9974;
         </button>
-        <button id="gearBtn" class="iconbtn" title="Settings">&#9881;</button>
+        <button id="gearBtn" class="iconbtn" aria-label="Settings" title="Settings">&#9881;</button>
       </div>
 
       <div id="stage">
         <canvas id="screen" width="1280" height="720"></canvas>
         <div id="hint">Connecting&hellip;</div>
-        <button id="immersiveRestore" class="hidden" title="Show controls">
-          &#9974;
-        </button>
       </div>
 
       <div id="toolbar">
@@ -641,6 +680,22 @@
           <div id="ccMore" class="scrollstrip hidden"></div>
         </div>
       </div>
+      <div id="dock" role="toolbar" aria-label="Controls">
+        <button id="dockToggle" aria-label="Controls" aria-expanded="false">
+          &#9776;
+        </button>
+        <div id="dockPanel" class="hidden">
+          <button class="dockbtn" id="dkKb" aria-label="Keyboard" aria-pressed="false">&#9000;</button>
+          <button class="dockbtn" id="dkEsc" aria-label="Escape key">Esc</button>
+          <button class="dockbtn" id="dkRot" aria-label="Rotate screen">&#10227;</button>
+          <button class="dockbtn" id="dkFit" aria-label="Fit whole screen">Fit</button>
+          <button class="dockbtn" id="dk11" aria-label="Actual size, 1 to 1">1:1</button>
+          <button class="dockbtn" id="dkCenter" aria-label="Recenter on cursor">&#8982;</button>
+          <button class="dockbtn" id="dkBars" aria-label="Show or hide bars" aria-pressed="false">&#9974;</button>
+          <button class="dockbtn" id="dkSet" aria-label="Settings">&#9881;</button>
+        </div>
+      </div>
+
     <div id="settings" class="hidden">
       <div class="panel">
         <h2>Settings</h2>
@@ -748,7 +803,9 @@
         var kbToggle = document.getElementById("kbToggle");
         var gearBtn = document.getElementById("gearBtn");
         var immersiveBtn = document.getElementById("immersiveBtn");
-        var immersiveRestore = document.getElementById("immersiveRestore");
+        var dock = document.getElementById("dock");
+        var dockToggle = document.getElementById("dockToggle");
+        var dockPanel = document.getElementById("dockPanel");
         var settingsPanel = document.getElementById("settings");
         var closeSettingsBtn = document.getElementById("closeSettings");
         var qQuality = document.getElementById("qQuality");
@@ -1318,28 +1375,21 @@
         /* =========================================================================
          * Immersive mode: hide #topbar + #toolbar so the streamed screen fills
          * the whole viewport (biggest win in landscape, where chrome eats a
-         * large fraction of the ~330-400px of available height). A small
-         * translucent floating handle (#immersiveRestore, cornered top-right,
-         * above the canvas) brings the chrome back. Touch gestures on the
-         * canvas are untouched either way — only the surrounding chrome toggles.
+         * large fraction of the ~330-400px of available height). The floating
+         * dock stays visible in this mode and its "bars" button brings the
+         * chrome back. Touch gestures on the canvas are untouched either way — only the surrounding chrome toggles.
          * ========================================================================= */
         var immersiveActive = false;
         function setImmersive(on) {
           immersiveActive = on;
           if (topbar) topbar.classList.toggle("hidden", on);
           if (toolbar) toolbar.classList.toggle("hidden", on);
-          if (immersiveRestore)
-            immersiveRestore.classList.toggle("hidden", !on);
+          document.getElementById("dkBars").setAttribute("aria-pressed", on ? "true" : "false");
           fitCanvas(); // #stage just resized (chrome hidden/shown) — re-fit + re-clamp.
         }
         if (immersiveBtn) {
           immersiveBtn.addEventListener("click", function () {
             setImmersive(true);
-          });
-        }
-        if (immersiveRestore) {
-          immersiveRestore.addEventListener("click", function () {
-            setImmersive(false);
           });
         }
 
@@ -1355,6 +1405,161 @@
         window.addEventListener("orientationchange", function () {
           fitCanvas();
           setTimeout(fitCanvas, 300);
+        });
+
+        /* =========================================================================
+         * View actions: Fit / 1:1 / Recenter (all in layer coordinates)
+         * ========================================================================= */
+        var lastPointerNorm = { x: 0.5, y: 0.5 }; // last remote cursor position we sent
+
+        function zoomAbout(lx, ly, newS) {
+          var oldS = viewScale;
+          newS = Math.min(VIEW_MAX_SCALE, Math.max(VIEW_MIN_SCALE, newS));
+          var b = getBaseRect();
+          var fx = lx - b.left,
+            fy = ly - b.top;
+          viewTx = fx - (fx - viewTx) * (newS / oldS);
+          viewTy = fy - (fy - viewTy) * (newS / oldS);
+          viewScale = newS <= VIEW_SNAP_SCALE ? 1 : newS;
+          clampView();
+          applyViewTransform();
+        }
+        function viewFit() {
+          viewScale = 1;
+          viewTx = 0;
+          viewTy = 0;
+          applyViewTransform();
+        }
+        /* "1:1" = one stream pixel per CSS pixel, about the stage centre. */
+        function viewActual() {
+          var b = getBaseRect();
+          var sr = b.stageRect;
+          zoomAbout(
+            (sr.left + sr.right) / 2,
+            (sr.top + sr.bottom) / 2,
+            Math.max(1.5, canvas.width / b.width),
+          );
+        }
+        /* Centre the stage on the remote cursor (or the middle if unknown). */
+        function viewRecenter() {
+          if (viewScale <= VIEW_MIN_SCALE) return;
+          var b = getBaseRect();
+          var sr = b.stageRect;
+          viewTx =
+            (sr.left + sr.right) / 2 -
+            b.left -
+            lastPointerNorm.x * b.width * viewScale;
+          viewTy =
+            (sr.top + sr.bottom) / 2 -
+            b.top -
+            lastPointerNorm.y * b.height * viewScale;
+          clampView();
+          applyViewTransform();
+        }
+
+        /* =========================================================================
+         * Floating dock: collapsed to one button; the button also drags the
+         * dock. Position is stored as a fraction of the layer (so it follows
+         * rotation/resize) and is clamped fully on-screen after every drag,
+         * expand/collapse, rotate and resize.
+         * ========================================================================= */
+        var DOCK_KEY = "mla_dock";
+        var dockPos = (function () {
+          try {
+            var d = JSON.parse(localStorage.getItem(DOCK_KEY));
+            if (d && isFinite(d.x) && isFinite(d.y)) return d;
+          } catch (e) {}
+          return { x: 1, y: 0.55 };
+        })();
+        function placeDock() {
+          var w = dock.offsetWidth,
+            h = dock.offsetHeight;
+          var x = Math.min(Math.max(0, dockPos.x * layerW), Math.max(0, layerW - w));
+          var y = Math.min(Math.max(0, dockPos.y * layerH), Math.max(0, layerH - h));
+          dock.style.left = x + "px";
+          dock.style.top = y + "px";
+        }
+        function saveDock() {
+          try {
+            localStorage.setItem(DOCK_KEY, JSON.stringify(dockPos));
+          } catch (e) {}
+        }
+        layerListeners.push(placeDock);
+
+        function setDockOpen(on) {
+          dockPanel.classList.toggle("hidden", !on);
+          dock.classList.toggle("open", on);
+          dockToggle.setAttribute("aria-expanded", on ? "true" : "false");
+          placeDock();
+        }
+        var dockDrag = null;
+        dockToggle.addEventListener("pointerdown", function (e) {
+          var p = toLayer(e.clientX, e.clientY);
+          dockDrag = {
+            id: e.pointerId,
+            px: p.x,
+            py: p.y,
+            ox: dock.offsetLeft,
+            oy: dock.offsetTop,
+            moved: false,
+          };
+          try {
+            dockToggle.setPointerCapture(e.pointerId);
+          } catch (err) {}
+        });
+        dockToggle.addEventListener("pointermove", function (e) {
+          if (!dockDrag || e.pointerId !== dockDrag.id) return;
+          var p = toLayer(e.clientX, e.clientY);
+          var dx = p.x - dockDrag.px,
+            dy = p.y - dockDrag.py;
+          if (!dockDrag.moved && Math.abs(dx) + Math.abs(dy) < 8) return;
+          dockDrag.moved = true;
+          dockPos = {
+            x: (dockDrag.ox + dx) / layerW,
+            y: (dockDrag.oy + dy) / layerH,
+          };
+          placeDock();
+        });
+        function endDockDrag(e) {
+          if (!dockDrag || e.pointerId !== dockDrag.id) return;
+          if (dockDrag.moved) {
+            // Store the clamped position so it round-trips.
+            dockPos = {
+              x: dock.offsetLeft / layerW,
+              y: dock.offsetTop / layerH,
+            };
+            saveDock();
+          }
+        }
+        dockToggle.addEventListener("pointerup", endDockDrag);
+        dockToggle.addEventListener("pointercancel", function (e) {
+          endDockDrag(e);
+          dockDrag = null;
+        });
+        dockToggle.addEventListener("click", function () {
+          if (dockDrag && dockDrag.moved) {
+            dockDrag = null; // a drag is not a tap
+            return;
+          }
+          dockDrag = null;
+          setDockOpen(dockPanel.classList.contains("hidden"));
+        });
+        document.getElementById("dkKb").addEventListener("click", function () {
+          kbToggle.click();
+          this.setAttribute("aria-pressed", kbToggle.getAttribute("aria-pressed"));
+        });
+        document.getElementById("dkEsc").addEventListener("click", function () {
+          sendJSON({ t: "key", key: "esc" });
+        });
+        document.getElementById("dkRot").addEventListener("click", toggleRotate);
+        document.getElementById("dkFit").addEventListener("click", viewFit);
+        document.getElementById("dk11").addEventListener("click", viewActual);
+        document.getElementById("dkCenter").addEventListener("click", viewRecenter);
+        document.getElementById("dkBars").addEventListener("click", function () {
+          setImmersive(!immersiveActive);
+        });
+        document.getElementById("dkSet").addEventListener("click", function () {
+          settingsPanel.classList.remove("hidden");
         });
 
         /* Map a client-space (CSS px) point to normalized [0,1] screen coords,
@@ -1383,15 +1588,18 @@
          * Input message senders
          * ========================================================================= */
         function sendMove(n) {
+          lastPointerNorm = n;
           sendJSON({ t: "move", x: n.x, y: n.y });
         }
         function sendDown(n, button) {
+          lastPointerNorm = n;
           sendJSON({ t: "down", x: n.x, y: n.y, button: button });
         }
         function sendUp(n, button) {
           sendJSON({ t: "up", x: n.x, y: n.y, button: button });
         }
         function sendClick(n, button, dbl) {
+          lastPointerNorm = n;
           sendJSON({
             t: "click",
             x: n.x,
