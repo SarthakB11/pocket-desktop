@@ -150,6 +150,31 @@
       }
 
       /* ---------- immersive mode (hide chrome, stream fills viewport) ---------- */
+      /* ---------- minimap (shown only while zoomed) ---------- */
+      #minimap {
+        position: absolute;
+        left: 8px;
+        bottom: 8px;
+        z-index: 30;
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        border-radius: 6px;
+        overflow: hidden;
+        background: #000;
+        opacity: 0.85;
+        touch-action: none;
+      }
+      #miniCanvas {
+        display: block;
+        width: 112px;
+        height: 63px;
+      }
+      #miniView {
+        position: absolute;
+        border: 2px solid #4da3ff;
+        background: rgba(77, 163, 255, 0.18);
+        pointer-events: none;
+      }
+
       /* ---------- floating control dock ----------
          Draggable translucent control, position:fixed inside the (possibly
          rotated) #app layer, so it overlays #stage and never changes its size.
@@ -624,6 +649,10 @@
       <div id="stage">
         <canvas id="screen" width="1280" height="720"></canvas>
         <div id="hint">Connecting&hellip;</div>
+        <div id="minimap" class="hidden" role="img" aria-label="Minimap: drag to move the view">
+          <canvas id="miniCanvas" width="112" height="63"></canvas>
+          <div id="miniView"></div>
+        </div>
       </div>
 
       <div id="toolbar">
@@ -691,6 +720,7 @@
           <button class="dockbtn" id="dkFit" aria-label="Fit whole screen">Fit</button>
           <button class="dockbtn" id="dk11" aria-label="Actual size, 1 to 1">1:1</button>
           <button class="dockbtn" id="dkCenter" aria-label="Recenter on cursor">&#8982;</button>
+          <button class="dockbtn" id="dkMode" aria-label="Touch mode: click or pan" aria-pressed="false">Click</button>
           <button class="dockbtn" id="dkBars" aria-label="Show or hide bars" aria-pressed="false">&#9974;</button>
           <button class="dockbtn" id="dkSet" aria-label="Settings">&#9881;</button>
         </div>
@@ -803,6 +833,10 @@
         var kbToggle = document.getElementById("kbToggle");
         var gearBtn = document.getElementById("gearBtn");
         var immersiveBtn = document.getElementById("immersiveBtn");
+        var minimap = document.getElementById("minimap");
+        var miniCanvas = document.getElementById("miniCanvas");
+        var miniCtx = miniCanvas.getContext("2d", { alpha: false });
+        var miniView = document.getElementById("miniView");
         var dock = document.getElementById("dock");
         var dockToggle = document.getElementById("dockToggle");
         var dockPanel = document.getElementById("dockPanel");
@@ -1106,6 +1140,11 @@
             }
           }
           ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          if (
+            viewScale > VIEW_MIN_SCALE &&
+            performance.now() - lastMiniDraw > 250
+          )
+            drawMini(bitmap);
         }
 
         /* =========================================================================
@@ -1361,7 +1400,74 @@
           if (zoomResetBtn)
             zoomResetBtn.style.display =
               viewScale > VIEW_MIN_SCALE ? "" : "none";
+          updateMinimap();
         }
+
+        /* Minimap: shown only while zoomed. Reuses the already-decoded frame
+         * (drawn from drawFrame, throttled), no extra decode or network. */
+        var lastMiniDraw = 0;
+        function drawMini(src) {
+          miniCtx.drawImage(src, 0, 0, miniCanvas.width, miniCanvas.height);
+          lastMiniDraw = performance.now();
+        }
+        function updateMinimap() {
+          var show = viewScale > VIEW_MIN_SCALE;
+          var was = !minimap.classList.contains("hidden");
+          minimap.classList.toggle("hidden", !show);
+          if (!show) return;
+          var ar = canvas.height / canvas.width || 9 / 16;
+          var mh = Math.round(112 * ar);
+          if (miniCanvas.height !== mh) miniCanvas.height = mh;
+          miniCanvas.style.height = mh + "px";
+          if (!was) drawMini(canvas);
+          var b = getBaseRect(),
+            sr = b.stageRect;
+          var w = b.width * viewScale,
+            h = b.height * viewScale;
+          var l = Math.max(0, (sr.left - (b.left + viewTx)) / w),
+            t = Math.max(0, (sr.top - (b.top + viewTy)) / h);
+          var r = Math.min(1, (sr.right - (b.left + viewTx)) / w),
+            bt = Math.min(1, (sr.bottom - (b.top + viewTy)) / h);
+          miniView.style.left = l * 100 + "%";
+          miniView.style.top = t * 100 + "%";
+          miniView.style.width = Math.max(0, r - l) * 100 + "%";
+          miniView.style.height = Math.max(0, bt - t) * 100 + "%";
+        }
+        var miniDrag = null;
+        function miniPan(e) {
+          var p = toLayer(e.clientX, e.clientY);
+          var r = layerRect(miniCanvas);
+          viewCenterOn(
+            Math.min(1, Math.max(0, (p.x - r.left) / r.width)),
+            Math.min(1, Math.max(0, (p.y - r.top) / r.height)),
+          );
+        }
+        minimap.addEventListener("pointerdown", function (e) {
+          e.preventDefault();
+          e.stopPropagation(); // never reaches the remote
+          miniDrag = e.pointerId;
+          try {
+            minimap.setPointerCapture(e.pointerId);
+          } catch (err) {}
+          miniPan(e);
+        });
+        minimap.addEventListener("pointermove", function (e) {
+          if (miniDrag === e.pointerId) {
+            e.stopPropagation();
+            miniPan(e);
+          }
+        });
+        function miniEnd(e) {
+          if (miniDrag === e.pointerId) miniDrag = null;
+        }
+        minimap.addEventListener("pointerup", miniEnd);
+        minimap.addEventListener("pointercancel", miniEnd);
+        ["touchstart", "touchmove", "touchend", "click"].forEach(function (n) {
+          minimap.addEventListener(n, function (e) {
+            e.stopPropagation();
+            if (e.cancelable && n !== "click") e.preventDefault();
+          });
+        });
 
         if (zoomResetBtn) {
           zoomResetBtn.addEventListener("click", function () {
@@ -1442,17 +1548,15 @@
         }
         /* Centre the stage on the remote cursor (or the middle if unknown). */
         function viewRecenter() {
+          viewCenterOn(lastPointerNorm.x, lastPointerNorm.y);
+        }
+        /* Put normalized image point (nx, ny) in the middle of the stage. */
+        function viewCenterOn(nx, ny) {
           if (viewScale <= VIEW_MIN_SCALE) return;
           var b = getBaseRect();
           var sr = b.stageRect;
-          viewTx =
-            (sr.left + sr.right) / 2 -
-            b.left -
-            lastPointerNorm.x * b.width * viewScale;
-          viewTy =
-            (sr.top + sr.bottom) / 2 -
-            b.top -
-            lastPointerNorm.y * b.height * viewScale;
+          viewTx = (sr.left + sr.right) / 2 - b.left - nx * b.width * viewScale;
+          viewTy = (sr.top + sr.bottom) / 2 - b.top - ny * b.height * viewScale;
           clampView();
           applyViewTransform();
         }
@@ -1782,8 +1886,60 @@
           if (e.touches.length > 0 && !lockNewGestures) beginGesture(e.touches);
         }
 
+        /* Pan/Click toggle (persisted, default Click = original behaviour).
+         * In Pan, one finger only moves the view and never sends input;
+         * two-finger gestures are unchanged. */
+        var NAV_KEY = "mla_nav";
+        var navPan = localStorage.getItem(NAV_KEY) === "pan";
+        var dkMode = document.getElementById("dkMode");
+        function renderNavMode() {
+          dkMode.textContent = navPan ? "Pan" : "Click";
+          dkMode.setAttribute("aria-pressed", navPan ? "true" : "false");
+        }
+        dkMode.addEventListener("click", function () {
+          navPan = !navPan;
+          try {
+            localStorage.setItem(NAV_KEY, navPan ? "pan" : "click");
+          } catch (e) {}
+          renderNavMode();
+        });
+        renderNavMode();
+
+        /* Edge auto-pan while dragging at zoom > 1: nudge the view toward the
+         * edge the finger is near and resend the cursor each tick so the
+         * dragged object keeps following. */
+        var EDGE_ZONE = 40,
+          EDGE_MAX_STEP = 14;
+        var edgeRaf = 0;
+        function edgeTick() {
+          edgeRaf = 0;
+          var g = gesture;
+          if (!g || g.mode !== "single" || !g.dragging || viewScale <= VIEW_MIN_SCALE)
+            return;
+          var sr = getBaseRect().stageRect;
+          function push(v, lo, hi) {
+            if (v < lo + EDGE_ZONE) return Math.min(1, (lo + EDGE_ZONE - v) / EDGE_ZONE) * EDGE_MAX_STEP;
+            if (v > hi - EDGE_ZONE) return -Math.min(1, (v - (hi - EDGE_ZONE)) / EDGE_ZONE) * EDGE_MAX_STEP;
+            return 0;
+          }
+          var ox = viewTx,
+            oy = viewTy;
+          viewTx += push(g.lastL.x, sr.left, sr.right);
+          viewTy += push(g.lastL.y, sr.top, sr.bottom);
+          clampView();
+          if (viewTx !== ox || viewTy !== oy) {
+            applyViewTransform();
+            g.lastNorm = mapLayer(g.lastL.x, g.lastL.y);
+            sendMove(g.lastNorm);
+          }
+          edgeRaf = requestAnimationFrame(edgeTick);
+        }
+
         function beginGesture(touches) {
-          if (touches.length === 1) {
+          if (touches.length === 1 && navPan) {
+            var pp = lp(touches[0]);
+            gesture = { mode: "pan", lastX: pp.x, lastY: pp.y };
+          } else if (touches.length === 1) {
             var p0 = lp(touches[0]);
             var norm = mapLayer(p0.x, p0.y);
             var g = {
@@ -1837,10 +1993,21 @@
         }
 
         function updateGesture(touches) {
-          if (gesture.mode === "single") {
+          if (gesture.mode === "pan") {
+            var pt = touches[0];
+            if (!pt) return;
+            var pq = lp(pt);
+            viewTx += pq.x - gesture.lastX;
+            viewTy += pq.y - gesture.lastY;
+            gesture.lastX = pq.x;
+            gesture.lastY = pq.y;
+            clampView();
+            applyViewTransform();
+          } else if (gesture.mode === "single") {
             var t = touches[0];
             if (!t) return;
             var tp = lp(t);
+            gesture.lastL = tp;
             var dx = tp.x - gesture.startClientX,
               dy = tp.y - gesture.startClientY;
             var dist = Math.sqrt(dx * dx + dy * dy);
@@ -1852,6 +2019,7 @@
               gesture.dragging = true;
               clearTimeout(gesture.longPressTimer);
               sendDown(gesture.startNorm, "left");
+              if (!edgeRaf) edgeRaf = requestAnimationFrame(edgeTick);
             }
             if (gesture.dragging) {
               gesture.lastNorm = mapLayer(tp.x, tp.y);
