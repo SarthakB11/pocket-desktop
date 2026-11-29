@@ -78,3 +78,56 @@ The app searched-app names (`chrome`, `wt`, `claude`) MUST be overridable via se
 ## Auth flow
 
 1. Client connects. 2. If server has a PIN, it sends `{"t":"auth_required"}` and ignores all input until a valid `{"t":"auth","pin":...}` arrives, then replies `{"t":"auth_ok"}` and starts sending frames. Wrong PIN → `{"t":"auth_fail"}` then close. If no PIN configured, server streams immediately and treats any `auth` message as a no-op `auth_ok`.
+
+## HTTP endpoints and origin policy
+
+Besides `/ws`, the server answers plain HTTP. The WebSocket tables above are unchanged.
+
+| Route               | Purpose                                                              |
+| ------------------- | -------------------------------------------------------------------- |
+| `GET /` and assets  | the web client                                                       |
+| `GET /ws`           | the WebSocket described above                                        |
+| `POST /notify`      | forward a one-line message to ntfy (only when `--ntfy` is set)       |
+
+### Origin and Host rule for `/ws`
+
+Checked before the WebSocket upgrade, so a rejected request never reaches the PIN flow and does not count
+against the PIN throttle.
+
+- No `Origin` header (scripts, tools, non-browser clients): allowed.
+- `Origin` present: its host and port must equal the `Host` header's (lowercased, default port for the
+  scheme stripped, IPv6 brackets ignored), and the `Host` name must be an IP literal, `localhost`, this
+  machine's hostname, or a name given with `--allow-host`. The Host rule is what stops DNS rebinding,
+  where a hostile page's Origin and Host would otherwise match.
+- `Origin: null` and non-http(s) origins are rejected.
+- A rejection is `403` with a fixed body, logged at warning level with the Origin and Host values.
+
+Use `--allow-host <name>` (repeatable) or `ALLOW_HOSTS=a,b` for names such as a MagicDNS name or the
+name served by `tailscale serve`. A reverse proxy that rewrites `Host` makes Origin and Host differ and is
+rejected; keep the original `Host` header when proxying.
+
+### `POST /notify`
+
+Body: the message, UTF-8 text. It is collapsed to one line and cut at 200 characters. Bodies over 4 KiB
+get `413`; an empty message gets `400`.
+
+| Status | Meaning                                                                      |
+| ------ | ---------------------------------------------------------------------------- |
+| `202`  | accepted, forwarded to ntfy in the background                                |
+| `403`  | request refused (see below)                                                  |
+| `404`  | ntfy is not configured                                                       |
+| `429`  | rate limit: about 1 per second, burst of 5                                   |
+
+A request is accepted only if all of these hold, otherwise `403`:
+
+- the TCP peer is a loopback address (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.1`);
+- no `Origin` header;
+- no `X-Forwarded-*`, `Forwarded`, `X-Real-IP` or `Tailscale-*` header;
+- the header `X-Notify: 1` is present (a web page cannot add it without a CORS preflight, and the server
+  sends no CORS headers);
+- `Host` is `localhost` or a loopback IP.
+
+Settings come from the command line or environment only: `--ntfy` / `NTFY_URL` (topic URL, a secret),
+`--notify-click` / `NOTIFY_CLICK_URL` (link opened on tap). Nothing in the request chooses the destination,
+click link or title. The ntfy URL is never printed or logged, and upstream responses are never returned
+to the caller. See `docs/NOTIFICATIONS.md`.
