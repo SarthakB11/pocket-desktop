@@ -1389,11 +1389,6 @@
           if (rotDeg === 270) return { x: vpH - cy, y: cx };
           return { x: cx, y: cy };
         }
-        function toLayerDelta(dx, dy) {
-          if (rotDeg === 90) return { x: dy, y: -dx };
-          if (rotDeg === 270) return { x: -dy, y: dx };
-          return { x: dx, y: dy };
-        }
         /* Bounding box of an element expressed in layer coordinates. */
         function layerRect(el) {
           var r = el.getBoundingClientRect();
@@ -1697,14 +1692,6 @@
         } else {
           window.addEventListener("resize", fitCanvas);
         }
-        // Always wire orientationchange (ResizeObserver on #stage doesn't fire
-        // in every browser purely from a rotation event before layout settles).
-        // Some browsers report stale stage/window sizes for a moment right
-        // after the event fires, so re-fit again a beat later too.
-        window.addEventListener("orientationchange", function () {
-          fitCanvas();
-          setTimeout(fitCanvas, 300);
-        });
 
         /* =========================================================================
          * View actions: Fit / 1:1 / Recenter (all in layer coordinates)
