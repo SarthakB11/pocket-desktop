@@ -551,75 +551,75 @@
      streamed screen. These rules shrink chrome padding/fonts/buttons and cap
      the toolbar's height (scrolling internally, so an open #ccPalette can't
      push #stage toward zero height) even when NOT in immersive mode. */
-      @media (orientation: landscape) {
-        #topbar {
+      @media all {
+        #app.land #topbar {
           padding: 3px 8px;
           gap: 6px;
         }
-        #topbar .iconbtn {
+        #app.land #topbar .iconbtn {
           width: 30px;
           height: 26px;
           font-size: 14px;
         }
-        #ccToggle {
+        #app.land #ccToggle {
           padding: 0 8px;
           font-size: 12px;
         }
-        #zoomResetBtn {
+        #app.land #zoomResetBtn {
           padding: 0 7px;
           font-size: 11px;
         }
-        #fpsLabel {
+        #app.land #fpsLabel {
           font-size: 11px;
           min-width: 42px;
         }
-        .dot {
+        #app.land .dot {
           width: 9px;
           height: 9px;
         }
 
         /* Cap total toolbar height so a long/open ccPalette can't crush the
          stage; the toolbar becomes its own internally-scrolling region. */
-        #toolbar {
-          max-height: 45vh;
+        #app.land #toolbar {
+          max-height: 45%;
           overflow-y: auto;
           touch-action: pan-y;
           -webkit-overflow-scrolling: touch;
         }
-        .scrollstrip {
+        #app.land .scrollstrip {
           padding: 5px 8px;
           gap: 6px;
         }
-        .pbtn {
+        #app.land .pbtn {
           padding: 5px 9px;
           font-size: 11px;
           min-width: 46px;
           gap: 1px;
         }
-        .pbtn .ic {
+        #app.land .pbtn .ic {
           font-size: 14px;
         }
-        #quickkeys {
+        #app.land #quickkeys {
           padding: 0 8px 5px 8px;
           gap: 6px;
         }
-        .qkbtn {
+        #app.land .qkbtn {
           padding: 6px 9px;
           font-size: 11px;
           min-width: 36px;
           min-height: 32px;
         }
-        .arrows {
+        #app.land .arrows {
           grid-template-columns: repeat(3, 30px);
           grid-template-rows: repeat(2, 30px);
         }
-        .arrows button {
+        #app.land .arrows button {
           font-size: 13px;
         }
 
         /* CC palette gets its own sane cap + scroll too (belt-and-suspenders
          with the #toolbar cap above, since it's the tallest sub-region). */
-        #ccPalette {
+        #app.land #ccPalette {
           max-height: 30vh;
           overflow-y: auto;
           touch-action: pan-y;
@@ -870,6 +870,7 @@
     <!-- hidden field used solely to raise the mobile soft keyboard and capture text -->
     <input
       id="kbInput"
+      aria-label="Keyboard input"
       type="text"
       autocapitalize="off"
       autocorrect="off"
@@ -1374,22 +1375,19 @@
           var v = +localStorage.getItem(ROT_KEY);
           return v === 90 || v === 270 ? v : 0;
         })();
+        var dkRotBtn = document.getElementById("dkRot");
         var rotDeg = 0,
           vpW = window.innerWidth,
           vpH = window.innerHeight,
           layerW = vpW,
-          layerH = vpH;
+          layerH = vpH,
+          devPortrait = vpH > vpW; // device shape; only a WIDTH change re-evaluates it (a soft keyboard only shrinks the height)
         var layerListeners = [];
 
         function toLayer(cx, cy) {
           if (rotDeg === 90) return { x: cy, y: vpW - cx };
           if (rotDeg === 270) return { x: vpH - cy, y: cx };
           return { x: cx, y: cy };
-        }
-        function toLayerDelta(dx, dy) {
-          if (rotDeg === 90) return { x: dy, y: -dx };
-          if (rotDeg === 270) return { x: -dy, y: dx };
-          return { x: dx, y: dy };
         }
         /* Bounding box of an element expressed in layer coordinates. */
         function layerRect(el) {
@@ -1411,9 +1409,10 @@
         }
 
         function layoutLayer() {
+          if (window.innerWidth !== vpW) devPortrait = window.innerHeight > window.innerWidth;
           vpW = window.innerWidth;
           vpH = window.innerHeight;
-          var want = rotIntent && vpH > vpW ? rotIntent : 0;
+          var want = rotIntent && devPortrait ? rotIntent : 0;
           rotDeg = want;
           if (want) {
             layerW = vpH;
@@ -1433,7 +1432,10 @@
             appEl.style.height = "";
             appEl.style.transform = "";
           }
-          rotateBtn.setAttribute("aria-pressed", rotIntent ? "true" : "false");
+          rotateBtn.setAttribute("aria-pressed", want ? "true" : "false");
+          // rotating is only offered when the device itself is portrait
+          rotateBtn.style.display = dkRotBtn.style.display = devPortrait ? "" : "none";
+          appEl.classList.toggle("land", layerW > layerH);
           fitCanvas();
           layerListeners.forEach(function (fn) {
             fn();
@@ -1690,14 +1692,6 @@
         } else {
           window.addEventListener("resize", fitCanvas);
         }
-        // Always wire orientationchange (ResizeObserver on #stage doesn't fire
-        // in every browser purely from a rotation event before layout settles).
-        // Some browsers report stale stage/window sizes for a moment right
-        // after the event fires, so re-fit again a beat later too.
-        window.addEventListener("orientationchange", function () {
-          fitCanvas();
-          setTimeout(fitCanvas, 300);
-        });
 
         /* =========================================================================
          * View actions: Fit / 1:1 / Recenter (all in layer coordinates)
