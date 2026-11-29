@@ -68,6 +68,16 @@
         padding-bottom: env(safe-area-inset-bottom);
       }
 
+      /* Rotated layer (CSS fallback rotation). JS sets width/height/transform
+         from the live viewport; every touch consumer goes through toLayer(). */
+      #app.rot {
+        inset: auto;
+        top: 0;
+        left: 0;
+        padding: 0; /* shortcut: safe-area insets are in the unrotated frame, ignored when rotated */
+        transform-origin: 0 0;
+      }
+
       /* ---------- top status bar ---------- */
       #topbar {
         flex: 0 0 auto;
@@ -140,27 +150,150 @@
       }
 
       /* ---------- immersive mode (hide chrome, stream fills viewport) ---------- */
-      #immersiveRestore {
+      /* ---------- in-page PIN entry ---------- */
+      #pinModal {
         position: fixed;
-        top: calc(env(safe-area-inset-top) + 8px);
-        right: calc(env(safe-area-inset-right) + 8px);
-        z-index: 45; /* above canvas/chrome, below the #settings overlay (50) */
-        width: 38px;
-        height: 38px;
-        border-radius: 50%;
-        background: rgba(18, 21, 28, 0.55);
-        border: 1px solid rgba(255, 255, 255, 0.18);
+        inset: 0;
+        z-index: 60;
+        background: rgba(0, 0, 0, 0.6);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        touch-action: manipulation;
+      }
+      #pinModal form {
+        width: min(320px, 88%);
+        background: #12151c;
+        border: 1px solid #262c3a;
+        border-radius: 14px;
+        padding: 16px;
+      }
+      #pinModal label {
+        display: block;
+        font-size: 14px;
+        margin-bottom: 10px;
+      }
+      #pinInput {
+        width: 100%;
+        font-size: 20px;
+        letter-spacing: 4px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid #2a3140;
+        background: #0a0c10;
         color: #e8edf5;
-        font-size: 16px;
+        -webkit-user-select: text;
+        user-select: text;
+      }
+      #pinModal .row {
+        display: flex;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      #pinModal button {
+        flex: 1;
+        min-height: 44px;
+        border-radius: 10px;
+        border: 1px solid #2a3140;
+        background: #1b2029;
+        color: #e8edf5;
+        font-size: 14px;
+      }
+      #pinOk {
+        background: #4da3ff !important;
+        color: #06101c !important;
+        border: none !important;
+        font-weight: 600;
+      }
+      .qkbtn[aria-pressed="true"] {
+        background: #2a3346;
+        border-color: #4da3ff;
+      }
+
+      /* ---------- minimap (shown only while zoomed) ---------- */
+      #minimap {
+        position: absolute;
+        left: 8px;
+        bottom: 8px;
+        z-index: 30;
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        border-radius: 6px;
+        overflow: hidden;
+        background: #000;
+        opacity: 0.85;
+        touch-action: none;
+      }
+      #miniCanvas {
+        display: block;
+        width: 112px;
+        height: 63px;
+      }
+      #miniView {
+        position: absolute;
+        border: 2px solid #4da3ff;
+        background: rgba(77, 163, 255, 0.18);
+        pointer-events: none;
+      }
+
+      /* ---------- floating control dock ----------
+         Draggable translucent control, position:fixed inside the (possibly
+         rotated) #app layer, so it overlays #stage and never changes its size.
+         The legacy top bar and bottom toolbar are KEPT in normal mode; in
+         immersive mode they are hidden and the dock is the only chrome (its
+         "bars" button brings them back). ---------- */
+      #dock {
+        position: fixed;
+        left: 0;
+        top: 0;
+        z-index: 40; /* above canvas/minimap, below #settings (50) */
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 6px;
+        touch-action: none;
+      }
+      #dockToggle,
+      .dockbtn {
+        width: 46px;
+        height: 46px;
+        border-radius: 12px;
+        background: rgba(18, 21, 28, 0.72);
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        color: #e8edf5;
+        font-size: 18px;
         display: flex;
         align-items: center;
         justify-content: center;
         backdrop-filter: blur(4px);
         -webkit-backdrop-filter: blur(4px);
-        pointer-events: auto;
+        padding: 0;
       }
-      #immersiveRestore:active {
-        background: rgba(77, 163, 255, 0.35);
+      #dockToggle {
+        border-radius: 50%;
+        opacity: 0.6;
+        touch-action: none;
+      }
+      #dock.open #dockToggle {
+        opacity: 1;
+        border-color: #4da3ff;
+      }
+      #dockPanel {
+        display: grid;
+        grid-template-columns: repeat(4, 46px);
+        gap: 5px;
+        padding: 6px;
+        border-radius: 14px;
+        background: rgba(10, 12, 16, 0.6);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+      }
+      .dockbtn:active,
+      .dockbtn[aria-pressed="true"] {
+        background: rgba(42, 51, 70, 0.9);
+        border-color: #4da3ff;
+      }
+      .dockbtn {
+        font-size: 14px;
+        font-weight: 600;
       }
 
       /* ---------- stream stage ---------- */
@@ -529,6 +662,7 @@
           id="ccToggle"
           class="iconbtn"
           aria-pressed="false"
+          aria-label="Claude Code shortcuts"
           title="Claude Code shortcuts"
         >
           &#955; CC
@@ -536,15 +670,26 @@
         <button
           id="zoomResetBtn"
           class="iconbtn"
+          aria-label="Reset zoom"
           title="Reset zoom"
           style="display: none"
         >
           1:1
         </button>
         <button
+          id="rotateBtn"
+          class="iconbtn"
+          aria-pressed="false"
+          aria-label="Rotate screen"
+          title="Rotate screen"
+        >
+          &#10227;
+        </button>
+        <button
           id="kbToggle"
           class="iconbtn"
           aria-pressed="false"
+          aria-label="Keyboard"
           title="Keyboard"
         >
           &#9000;
@@ -553,19 +698,21 @@
           id="immersiveBtn"
           class="iconbtn"
           aria-pressed="false"
+          aria-label="Hide bars, dock only"
           title="Hide controls"
         >
           &#9974;
         </button>
-        <button id="gearBtn" class="iconbtn" title="Settings">&#9881;</button>
+        <button id="gearBtn" class="iconbtn" aria-label="Settings" title="Settings">&#9881;</button>
       </div>
 
       <div id="stage">
         <canvas id="screen" width="1280" height="720"></canvas>
         <div id="hint">Connecting&hellip;</div>
-        <button id="immersiveRestore" class="hidden" title="Show controls">
-          &#9974;
-        </button>
+        <div id="minimap" class="hidden" role="img" aria-label="Minimap: drag to move the view">
+          <canvas id="miniCanvas" width="112" height="63"></canvas>
+          <div id="miniView"></div>
+        </div>
       </div>
 
       <div id="toolbar">
@@ -607,13 +754,23 @@
           <button class="qkbtn" data-key="tab">Tab</button>
           <button class="qkbtn" data-combo="ctrl,c">Ctrl+C</button>
           <button class="qkbtn" data-combo="ctrl,v">Ctrl+V</button>
+          <button class="qkbtn" data-combo="ctrl,a">Ctrl+A</button>
+          <button class="qkbtn" data-combo="ctrl,z">Ctrl+Z</button>
+          <button class="qkbtn" data-combo="ctrl,x">Ctrl+X</button>
+          <button class="qkbtn" data-combo="ctrl,s">Ctrl+S</button>
+          <button class="qkbtn" data-mod="ctrl" aria-pressed="false" aria-label="Ctrl, sticky">Ctrl&#8226;</button>
+          <button class="qkbtn" data-mod="alt" aria-pressed="false" aria-label="Alt, sticky">Alt&#8226;</button>
+          <button class="qkbtn" data-mod="shift" aria-pressed="false" aria-label="Shift, sticky">Shift&#8226;</button>
+          <button class="qkbtn" data-mod="win" aria-pressed="false" aria-label="Windows key, sticky">Win&#8226;</button>
+          <button class="qkbtn" id="fnToggle" aria-pressed="false" aria-label="Function keys">F1-12</button>
           <div class="arrows">
-            <button class="a-up" data-key="up">&#8593;</button>
-            <button class="a-left" data-key="left">&#8592;</button>
-            <button class="a-down" data-key="down">&#8595;</button>
-            <button class="a-right" data-key="right">&#8594;</button>
+            <button class="a-up" aria-label="Up arrow" data-key="up">&#8593;</button>
+            <button class="a-left" aria-label="Left arrow" data-key="left">&#8592;</button>
+            <button class="a-down" aria-label="Down arrow" data-key="down">&#8595;</button>
+            <button class="a-right" aria-label="Right arrow" data-key="right">&#8594;</button>
           </div>
         </div>
+        <div id="fkeys" class="scrollstrip hidden"></div>
         <div id="ccPalette" class="hidden">
           <div id="ccEssential" class="scrollstrip"></div>
           <div id="ccMoreRow">
@@ -622,19 +779,35 @@
           <div id="ccMore" class="scrollstrip hidden"></div>
         </div>
       </div>
-    </div>
-
-    <!-- hidden field used solely to raise the mobile soft keyboard and capture text -->
-    <input
-      id="kbInput"
-      type="text"
-      autocapitalize="off"
-      autocorrect="off"
-      autocomplete="off"
-      spellcheck="false"
-      inputmode="text"
-      enterkeyhint="enter"
-    />
+      <div id="pinModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="pinLabel">
+        <form id="pinForm" autocomplete="off">
+          <label id="pinLabel" for="pinInput">Enter PIN for remote access</label>
+          <input id="pinInput" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done" />
+          <div class="row">
+            <button type="button" id="pinCancel">Cancel</button>
+            <button type="submit" id="pinOk">Unlock</button>
+          </div>
+        </form>
+      </div>
+      <div id="dock" role="toolbar" aria-label="Controls">
+        <button id="dockToggle" aria-label="Controls" aria-expanded="false">
+          &#9776;
+        </button>
+        <div id="dockPanel" class="hidden">
+          <button class="dockbtn" id="dkKb" aria-label="Keyboard" aria-pressed="false">&#9000;</button>
+          <button class="dockbtn" id="dkEsc" aria-label="Escape key">Esc</button>
+          <button class="dockbtn" id="dkRot" aria-label="Rotate screen">&#10227;</button>
+          <button class="dockbtn" id="dkFit" aria-label="Fit whole screen">Fit</button>
+          <button class="dockbtn" id="dk11" aria-label="Actual size, 1 to 1">1:1</button>
+          <button class="dockbtn" id="dkCenter" aria-label="Recenter on cursor">&#8982;</button>
+          <button class="dockbtn" id="dkMode" aria-label="Touch mode: click or pan" aria-pressed="false">Click</button>
+          <button class="dockbtn" id="dkBars" aria-label="Show or hide bars" aria-pressed="false">&#9974;</button>
+          <button class="dockbtn" data-mod="ctrl" aria-label="Ctrl, sticky" aria-pressed="false">Ctrl</button>
+          <button class="dockbtn" data-mod="alt" aria-label="Alt, sticky" aria-pressed="false">Alt</button>
+          <button class="dockbtn" data-mod="shift" aria-label="Shift, sticky" aria-pressed="false">Shift</button>
+          <button class="dockbtn" id="dkSet" aria-label="Settings">&#9881;</button>
+        </div>
+      </div>
 
     <div id="settings" class="hidden">
       <div class="panel">
@@ -673,6 +846,10 @@
           <button id="reconnectBtn">Reconnect</button>
           <button id="forgetPinBtn">Forget PIN</button>
         </div>
+        <div id="wakeRow" class="settings-row">
+          <button id="wakeBtn" aria-pressed="false">Keep screen awake: off</button>
+        </div>
+        <div id="wakeNote" class="stats hidden"></div>
         <div class="stats">
           Measured FPS: <span id="statFps">0</span> &middot; Last frame:
           <span id="statKb">0</span> KB
@@ -688,6 +865,20 @@
         <button id="closeSettings">Close</button>
       </div>
     </div>
+    </div>
+
+    <!-- hidden field used solely to raise the mobile soft keyboard and capture text -->
+    <input
+      id="kbInput"
+      type="text"
+      autocapitalize="off"
+      autocorrect="off"
+      autocomplete="off"
+      spellcheck="false"
+      inputmode="text"
+      enterkeyhint="enter"
+    />
+
 
     <script>
       (function () {
@@ -729,7 +920,13 @@
         var kbToggle = document.getElementById("kbToggle");
         var gearBtn = document.getElementById("gearBtn");
         var immersiveBtn = document.getElementById("immersiveBtn");
-        var immersiveRestore = document.getElementById("immersiveRestore");
+        var minimap = document.getElementById("minimap");
+        var miniCanvas = document.getElementById("miniCanvas");
+        var miniCtx = miniCanvas.getContext("2d", { alpha: false });
+        var miniView = document.getElementById("miniView");
+        var dock = document.getElementById("dock");
+        var dockToggle = document.getElementById("dockToggle");
+        var dockPanel = document.getElementById("dockPanel");
         var settingsPanel = document.getElementById("settings");
         var closeSettingsBtn = document.getElementById("closeSettings");
         var qQuality = document.getElementById("qQuality");
@@ -750,6 +947,8 @@
         var ccMoreToggle = document.getElementById("ccMoreToggle");
         var zoomResetBtn = document.getElementById("zoomResetBtn");
         var installBanner = document.getElementById("installBanner");
+        var appEl = document.getElementById("app");
+        var rotateBtn = document.getElementById("rotateBtn");
 
         /* =========================================================================
          * Service worker (PWA shell) — best-effort, never block the page on it
@@ -800,9 +999,59 @@
           }
         }
 
+        /* ---- liveness ----
+         * A static desktop sends no frames, so frame silence is NOT a failure
+         * signal. Liveness is ping/pong only, and only once the server is
+         * known to be past auth (auth_ok, or the first info/frame when no PIN
+         * is set, in which case the server never sends auth_ok): the server
+         * drops pings that arrive before auth and counts them against a limit.
+         * Any received message counts as proof of life. Paused while hidden. */
+        var PING_EVERY_MS = 5000,
+          DEAD_AFTER_MS = 13000,
+          UNREACHABLE_AFTER = 3;
+        var wdTimer = null,
+          lastRx = 0,
+          preOpenFails = 0;
+
+        function stopWatchdog() {
+          if (wdTimer) clearInterval(wdTimer);
+          wdTimer = null;
+        }
+        function startWatchdog() {
+          if (wdTimer) return;
+          lastRx = performance.now();
+          wdTimer = setInterval(function () {
+            if (document.hidden) {
+              lastRx = performance.now(); // grace period after returning
+              return;
+            }
+            if (performance.now() - lastRx > DEAD_AFTER_MS) {
+              dropConnection();
+              return;
+            }
+            sendJSON({ t: "ping" });
+          }, PING_EVERY_MS);
+        }
+        /* The browser has not noticed the socket is dead (half-open): abandon it. */
+        function dropConnection() {
+          stopWatchdog();
+          var old = ws;
+          if (old) {
+            old.onopen = old.onclose = old.onerror = old.onmessage = null;
+            try {
+              old.close();
+            } catch (e) {}
+          }
+          setStatus("disconnected");
+          setHint("Connection lost. Reconnecting…");
+          scheduleReconnect();
+        }
+
         function connect() {
+          stopWatchdog();
           setStatus("connecting");
-          if (!frameEverDrawn) setHint("Connecting…");
+          if (!frameEverDrawn && preOpenFails < UNREACHABLE_AFTER)
+            setHint("Connecting…");
           authed = false;
           authRequiredSeen = false;
           try {
@@ -812,12 +1061,26 @@
             return;
           }
           ws.binaryType = "blob"; // binary frames are raw JPEG bytes -> Blob -> createImageBitmap
+          var opened = false;
           ws.onopen = function () {
+            opened = true;
+            preOpenFails = 0;
             reconnectDelay = RECONNECT_BASE;
             setStatus("connected");
           };
           ws.onclose = function () {
+            stopWatchdog();
+            clearMods();
             setStatus("disconnected");
+            if (!opened) {
+              preOpenFails++;
+              if (preOpenFails >= UNREACHABLE_AFTER)
+                setHint(
+                  "Can't reach the laptop. Check you're on the same Wi-Fi or Tailscale and the server is running. Retrying…",
+                );
+            } else if (!authGateActive) {
+              setHint("Connection lost. Reconnecting…");
+            }
             if (authGateActive) return; // gated: wait for user tap on the hint to retry
             scheduleReconnect();
           };
@@ -886,20 +1149,51 @@
             if (document.hidden) {
               return;
             }
-            entered = window.prompt("Enter PIN for remote access:", "");
-            if (entered === null) {
-              // user cancelled - don't store/send anything, don't loop.
-              showPinRetry();
-              return;
-            }
-            setStoredPin(entered);
+            askPin();
+            return;
           }
           sendJSON({ t: "auth", pin: entered });
         }
 
+        /* In-page masked PIN entry (replaces window.prompt, which is blocked or
+         * unreliable in some WebViews). The PIN is never logged or shown. */
+        var pinModal = document.getElementById("pinModal");
+        var pinInput = document.getElementById("pinInput");
+        function askPin() {
+          if (!pinModal.classList.contains("hidden")) return;
+          pinInput.value = "";
+          pinModal.classList.remove("hidden");
+          setTimeout(function () {
+            pinInput.focus();
+          }, 50);
+        }
+        function closePin() {
+          pinInput.value = "";
+          pinModal.classList.add("hidden");
+          pinInput.blur();
+        }
+        document.getElementById("pinForm").addEventListener("submit", function (e) {
+          e.preventDefault();
+          var v = pinInput.value;
+          closePin();
+          if (!v) {
+            showPinRetry();
+            return;
+          }
+          setStoredPin(v);
+          sendJSON({ t: "auth", pin: v });
+        });
+        document.getElementById("pinCancel").addEventListener("click", function () {
+          closePin();
+          showPinRetry(); // user cancelled - store/send nothing, don't loop
+        });
+
         document.addEventListener("visibilitychange", function () {
-          if (!document.hidden && !authed) {
-            forceReconnect();
+          if (document.hidden) return;
+          if (!authed && !wdTimer) forceReconnect();
+          else if (wdTimer) {
+            lastRx = performance.now();
+            sendJSON({ t: "ping" }); // prompt a fresh pong right after resume
           }
         });
 
@@ -907,6 +1201,7 @@
          * Message handling: text (JSON control) vs binary (JPEG frame)
          * ========================================================================= */
         function onMessage(evt) {
+          lastRx = performance.now();
           if (typeof evt.data === "string") {
             var msg;
             try {
@@ -942,6 +1237,7 @@
         function handleControlMessage(msg) {
           switch (msg.t) {
             case "info":
+              startWatchdog(); // only sent to authenticated clients
               streamInfo = msg;
               layoutCanvas();
               if (!infoSeen) {
@@ -954,6 +1250,7 @@
               break;
             case "auth_ok":
               authed = true;
+              startWatchdog();
               authFailCount = 0;
               if (!frameEverDrawn) setHint("Waiting for stream…");
               break;
@@ -985,6 +1282,7 @@
           lastDrawnSeq = -1;
 
         function handleFrame(blob) {
+          startWatchdog();
           frameEverDrawn = true;
           setHint(null);
           lastFrameKB = blob.size / 1024;
@@ -1028,6 +1326,11 @@
             }
           }
           ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          if (
+            viewScale > VIEW_MIN_SCALE &&
+            performance.now() - lastMiniDraw > 250
+          )
+            drawMini(bitmap);
         }
 
         /* =========================================================================
@@ -1035,8 +1338,8 @@
          * The canvas element's CSS box IS the displayed image rect (no extra
          * offset math needed) — we size canvas.style.width/height to the fitted
          * box and center it in #stage via flexbox; #stage's own background shows
-         * through as the letterbox bars. Input mapping then just reads
-         * canvas.getBoundingClientRect().
+         * through as the letterbox bars. Input mapping goes through the
+         * coordinate layer (toLayer / mapLayer), not the canvas client rect.
          * ========================================================================= */
         function layoutCanvas() {
           if (streamInfo && streamInfo.sw && streamInfo.sh) {
@@ -1050,6 +1353,148 @@
           }
           fitCanvas();
         }
+
+        /* =========================================================================
+         * Coordinate layer
+         *
+         * #app is the "layer". When the viewport is portrait and the user wants
+         * landscape (and the orientation lock did not already make it landscape),
+         * #app is sized innerHeight x innerWidth and CSS-rotated 90/270 degrees.
+         * ALL view math (base rect, clamp, pinch, pan, scroll, minimap, dock,
+         * edge auto-pan) runs in the layer's own unrotated coordinates. Raw
+         * client coordinates are converted exactly once, with toLayer(), at the
+         * edge where a touch/pointer event is read.
+         *
+         * The persisted value is the INTENT (0/90/270). The applied rotation is
+         * derived from live state on every resize/orientation/fullscreen event,
+         * so a successful orientation lock can never double-rotate.
+         * ========================================================================= */
+        var ROT_KEY = "mla_rot";
+        var rotIntent = (function () {
+          var v = +localStorage.getItem(ROT_KEY);
+          return v === 90 || v === 270 ? v : 0;
+        })();
+        var rotDeg = 0,
+          vpW = window.innerWidth,
+          vpH = window.innerHeight,
+          layerW = vpW,
+          layerH = vpH;
+        var layerListeners = [];
+
+        function toLayer(cx, cy) {
+          if (rotDeg === 90) return { x: cy, y: vpW - cx };
+          if (rotDeg === 270) return { x: vpH - cy, y: cx };
+          return { x: cx, y: cy };
+        }
+        function toLayerDelta(dx, dy) {
+          if (rotDeg === 90) return { x: dy, y: -dx };
+          if (rotDeg === 270) return { x: -dy, y: dx };
+          return { x: dx, y: dy };
+        }
+        /* Bounding box of an element expressed in layer coordinates. */
+        function layerRect(el) {
+          var r = el.getBoundingClientRect();
+          var a = toLayer(r.left, r.top),
+            b = toLayer(r.right, r.bottom);
+          var l = Math.min(a.x, b.x),
+            t = Math.min(a.y, b.y),
+            rr = Math.max(a.x, b.x),
+            bb = Math.max(a.y, b.y);
+          return {
+            left: l,
+            top: t,
+            right: rr,
+            bottom: bb,
+            width: rr - l,
+            height: bb - t,
+          };
+        }
+
+        function layoutLayer() {
+          vpW = window.innerWidth;
+          vpH = window.innerHeight;
+          var want = rotIntent && vpH > vpW ? rotIntent : 0;
+          rotDeg = want;
+          if (want) {
+            layerW = vpH;
+            layerH = vpW;
+            appEl.classList.add("rot");
+            appEl.style.width = layerW + "px";
+            appEl.style.height = layerH + "px";
+            appEl.style.transform =
+              want === 90
+                ? "translate(" + vpW + "px,0) rotate(90deg)"
+                : "translate(0," + vpH + "px) rotate(-90deg)";
+          } else {
+            layerW = vpW;
+            layerH = vpH;
+            appEl.classList.remove("rot");
+            appEl.style.width = "";
+            appEl.style.height = "";
+            appEl.style.transform = "";
+          }
+          rotateBtn.setAttribute("aria-pressed", rotIntent ? "true" : "false");
+          fitCanvas();
+          layerListeners.forEach(function (fn) {
+            fn();
+          });
+        }
+
+        function isAppWrapper() {
+          return navigator.userAgent.indexOf("MLARemoteApp") !== -1;
+        }
+
+        /* One tap: 0 -> 90 -> 270 -> 0. Landscape is the useful target for a
+         * laptop screen; the second step flips which side the phone's top
+         * points to. Tries fullscreen + orientation lock first (not in the
+         * Android wrapper, whose WebView has no element fullscreen); when that
+         * is unavailable the CSS rotation applies. */
+        var enteredFs = false;
+        function toggleRotate() {
+          rotIntent = rotIntent === 0 ? 90 : rotIntent === 90 ? 270 : 0;
+          try {
+            localStorage.setItem(ROT_KEY, String(rotIntent));
+          } catch (e) {}
+          if (rotIntent === 90) tryOrientationLock();
+          else if (rotIntent === 0) releaseOrientationLock();
+          layoutLayer();
+        }
+        function tryOrientationLock() {
+          var so = screen.orientation;
+          if (!so || !so.lock || isAppWrapper()) return;
+          var de = document.documentElement;
+          var p =
+            !document.fullscreenElement && de.requestFullscreen
+              ? de.requestFullscreen().then(function () {
+                  enteredFs = true;
+                })
+              : Promise.resolve();
+          p.then(function () {
+            return so.lock("landscape");
+          }).catch(function () {
+            /* unsupported (iOS, desktop, WebView): CSS rotation stays in effect */
+          });
+        }
+        function releaseOrientationLock() {
+          try {
+            if (screen.orientation && screen.orientation.unlock)
+              screen.orientation.unlock();
+          } catch (e) {}
+          if (enteredFs && document.fullscreenElement && document.exitFullscreen) {
+            document.exitFullscreen().catch(function () {});
+          }
+          enteredFs = false;
+        }
+        rotateBtn.addEventListener("click", toggleRotate);
+        ["resize", "orientationchange", "fullscreenchange"].forEach(function (n) {
+          (n === "fullscreenchange" ? document : window).addEventListener(
+            n,
+            function () {
+              layoutLayer();
+              setTimeout(layoutLayer, 300); // some browsers report stale sizes briefly
+            },
+          );
+        });
 
         function fitCanvas() {
           var cw = stage.clientWidth,
@@ -1071,9 +1516,8 @@
         /* =========================================================================
          * Pinch-zoom / pan view state (client-side only — never moves the
          * remote cursor). Applied as an ADDITIONAL CSS transform layered on top
-         * of the base letterbox fit set above. Because canvas.getBoundingClientRect()
-         * reflects CSS transforms, mapPoint() (used by all touch handling) keeps
-         * mapping taps to the correct screen point with no extra math needed here.
+         * of the base letterbox fit set above. mapLayer() inverts this transform
+         * (base rect + viewTx/viewTy/viewScale) in layer coordinates.
          * ========================================================================= */
         var viewScale = 1,
           viewTx = 0,
@@ -1083,7 +1527,7 @@
          * flex-centered layout in #stage. Transform doesn't affect layout, so
          * this stays valid regardless of the current viewScale/viewTx/viewTy. */
         function getBaseRect() {
-          var stageRect = stage.getBoundingClientRect();
+          var stageRect = layerRect(stage);
           var dw = parseFloat(canvas.style.width) || canvas.width || 1;
           var dh = parseFloat(canvas.style.height) || canvas.height || 1;
           return {
@@ -1142,7 +1586,74 @@
           if (zoomResetBtn)
             zoomResetBtn.style.display =
               viewScale > VIEW_MIN_SCALE ? "" : "none";
+          updateMinimap();
         }
+
+        /* Minimap: shown only while zoomed. Reuses the already-decoded frame
+         * (drawn from drawFrame, throttled), no extra decode or network. */
+        var lastMiniDraw = 0;
+        function drawMini(src) {
+          miniCtx.drawImage(src, 0, 0, miniCanvas.width, miniCanvas.height);
+          lastMiniDraw = performance.now();
+        }
+        function updateMinimap() {
+          var show = viewScale > VIEW_MIN_SCALE;
+          var was = !minimap.classList.contains("hidden");
+          minimap.classList.toggle("hidden", !show);
+          if (!show) return;
+          var ar = canvas.height / canvas.width || 9 / 16;
+          var mh = Math.round(112 * ar);
+          if (miniCanvas.height !== mh) miniCanvas.height = mh;
+          miniCanvas.style.height = mh + "px";
+          if (!was) drawMini(canvas);
+          var b = getBaseRect(),
+            sr = b.stageRect;
+          var w = b.width * viewScale,
+            h = b.height * viewScale;
+          var l = Math.max(0, (sr.left - (b.left + viewTx)) / w),
+            t = Math.max(0, (sr.top - (b.top + viewTy)) / h);
+          var r = Math.min(1, (sr.right - (b.left + viewTx)) / w),
+            bt = Math.min(1, (sr.bottom - (b.top + viewTy)) / h);
+          miniView.style.left = l * 100 + "%";
+          miniView.style.top = t * 100 + "%";
+          miniView.style.width = Math.max(0, r - l) * 100 + "%";
+          miniView.style.height = Math.max(0, bt - t) * 100 + "%";
+        }
+        var miniDrag = null;
+        function miniPan(e) {
+          var p = toLayer(e.clientX, e.clientY);
+          var r = layerRect(miniCanvas);
+          viewCenterOn(
+            Math.min(1, Math.max(0, (p.x - r.left) / r.width)),
+            Math.min(1, Math.max(0, (p.y - r.top) / r.height)),
+          );
+        }
+        minimap.addEventListener("pointerdown", function (e) {
+          e.preventDefault();
+          e.stopPropagation(); // never reaches the remote
+          miniDrag = e.pointerId;
+          try {
+            minimap.setPointerCapture(e.pointerId);
+          } catch (err) {}
+          miniPan(e);
+        });
+        minimap.addEventListener("pointermove", function (e) {
+          if (miniDrag === e.pointerId) {
+            e.stopPropagation();
+            miniPan(e);
+          }
+        });
+        function miniEnd(e) {
+          if (miniDrag === e.pointerId) miniDrag = null;
+        }
+        minimap.addEventListener("pointerup", miniEnd);
+        minimap.addEventListener("pointercancel", miniEnd);
+        ["touchstart", "touchmove", "touchend", "click"].forEach(function (n) {
+          minimap.addEventListener(n, function (e) {
+            e.stopPropagation();
+            if (e.cancelable && n !== "click") e.preventDefault();
+          });
+        });
 
         if (zoomResetBtn) {
           zoomResetBtn.addEventListener("click", function () {
@@ -1156,28 +1667,21 @@
         /* =========================================================================
          * Immersive mode: hide #topbar + #toolbar so the streamed screen fills
          * the whole viewport (biggest win in landscape, where chrome eats a
-         * large fraction of the ~330-400px of available height). A small
-         * translucent floating handle (#immersiveRestore, cornered top-right,
-         * above the canvas) brings the chrome back. Touch gestures on the
-         * canvas are untouched either way — only the surrounding chrome toggles.
+         * large fraction of the ~330-400px of available height). The floating
+         * dock stays visible in this mode and its "bars" button brings the
+         * chrome back. Touch gestures on the canvas are untouched either way — only the surrounding chrome toggles.
          * ========================================================================= */
         var immersiveActive = false;
         function setImmersive(on) {
           immersiveActive = on;
           if (topbar) topbar.classList.toggle("hidden", on);
           if (toolbar) toolbar.classList.toggle("hidden", on);
-          if (immersiveRestore)
-            immersiveRestore.classList.toggle("hidden", !on);
+          document.getElementById("dkBars").setAttribute("aria-pressed", on ? "true" : "false");
           fitCanvas(); // #stage just resized (chrome hidden/shown) — re-fit + re-clamp.
         }
         if (immersiveBtn) {
           immersiveBtn.addEventListener("click", function () {
             setImmersive(true);
-          });
-        }
-        if (immersiveRestore) {
-          immersiveRestore.addEventListener("click", function () {
-            setImmersive(false);
           });
         }
 
@@ -1195,12 +1699,174 @@
           setTimeout(fitCanvas, 300);
         });
 
+        /* =========================================================================
+         * View actions: Fit / 1:1 / Recenter (all in layer coordinates)
+         * ========================================================================= */
+        var lastPointerNorm = { x: 0.5, y: 0.5 }; // last remote cursor position we sent
+
+        function zoomAbout(lx, ly, newS) {
+          var oldS = viewScale;
+          newS = Math.min(VIEW_MAX_SCALE, Math.max(VIEW_MIN_SCALE, newS));
+          var b = getBaseRect();
+          var fx = lx - b.left,
+            fy = ly - b.top;
+          viewTx = fx - (fx - viewTx) * (newS / oldS);
+          viewTy = fy - (fy - viewTy) * (newS / oldS);
+          viewScale = newS <= VIEW_SNAP_SCALE ? 1 : newS;
+          clampView();
+          applyViewTransform();
+        }
+        function viewFit() {
+          viewScale = 1;
+          viewTx = 0;
+          viewTy = 0;
+          applyViewTransform();
+        }
+        /* "1:1" = one stream pixel per CSS pixel, about the stage centre. */
+        function viewActual() {
+          var b = getBaseRect();
+          var sr = b.stageRect;
+          zoomAbout(
+            (sr.left + sr.right) / 2,
+            (sr.top + sr.bottom) / 2,
+            Math.max(1.5, canvas.width / b.width),
+          );
+        }
+        /* Centre the stage on the remote cursor (or the middle if unknown). */
+        function viewRecenter() {
+          viewCenterOn(lastPointerNorm.x, lastPointerNorm.y);
+        }
+        /* Put normalized image point (nx, ny) in the middle of the stage. */
+        function viewCenterOn(nx, ny) {
+          if (viewScale <= VIEW_MIN_SCALE) return;
+          var b = getBaseRect();
+          var sr = b.stageRect;
+          viewTx = (sr.left + sr.right) / 2 - b.left - nx * b.width * viewScale;
+          viewTy = (sr.top + sr.bottom) / 2 - b.top - ny * b.height * viewScale;
+          clampView();
+          applyViewTransform();
+        }
+
+        /* =========================================================================
+         * Floating dock: collapsed to one button; the button also drags the
+         * dock. Position is stored as a fraction of the layer (so it follows
+         * rotation/resize) and is clamped fully on-screen after every drag,
+         * expand/collapse, rotate and resize.
+         * ========================================================================= */
+        var DOCK_KEY = "mla_dock";
+        var dockPos = (function () {
+          try {
+            var d = JSON.parse(localStorage.getItem(DOCK_KEY));
+            if (d && isFinite(d.x) && isFinite(d.y)) return d;
+          } catch (e) {}
+          return { x: 1, y: 0.55 };
+        })();
+        function placeDock() {
+          var w = dock.offsetWidth,
+            h = dock.offsetHeight;
+          var x = Math.min(Math.max(0, dockPos.x * layerW), Math.max(0, layerW - w));
+          var y = Math.min(Math.max(0, dockPos.y * layerH), Math.max(0, layerH - h));
+          dock.style.left = x + "px";
+          dock.style.top = y + "px";
+        }
+        function saveDock() {
+          try {
+            localStorage.setItem(DOCK_KEY, JSON.stringify(dockPos));
+          } catch (e) {}
+        }
+        layerListeners.push(placeDock);
+
+        function setDockOpen(on) {
+          dockPanel.classList.toggle("hidden", !on);
+          dock.classList.toggle("open", on);
+          dockToggle.setAttribute("aria-expanded", on ? "true" : "false");
+          placeDock();
+        }
+        var dockDrag = null;
+        dockToggle.addEventListener("pointerdown", function (e) {
+          var p = toLayer(e.clientX, e.clientY);
+          dockDrag = {
+            id: e.pointerId,
+            px: p.x,
+            py: p.y,
+            ox: dock.offsetLeft,
+            oy: dock.offsetTop,
+            moved: false,
+          };
+          try {
+            dockToggle.setPointerCapture(e.pointerId);
+          } catch (err) {}
+        });
+        dockToggle.addEventListener("pointermove", function (e) {
+          if (!dockDrag || e.pointerId !== dockDrag.id) return;
+          var p = toLayer(e.clientX, e.clientY);
+          var dx = p.x - dockDrag.px,
+            dy = p.y - dockDrag.py;
+          if (!dockDrag.moved && Math.abs(dx) + Math.abs(dy) < 8) return;
+          dockDrag.moved = true;
+          dockPos = {
+            x: (dockDrag.ox + dx) / layerW,
+            y: (dockDrag.oy + dy) / layerH,
+          };
+          placeDock();
+        });
+        function endDockDrag(e) {
+          if (!dockDrag || e.pointerId !== dockDrag.id) return;
+          if (dockDrag.moved) {
+            // Store the clamped position so it round-trips.
+            dockPos = {
+              x: dock.offsetLeft / layerW,
+              y: dock.offsetTop / layerH,
+            };
+            saveDock();
+          }
+        }
+        dockToggle.addEventListener("pointerup", endDockDrag);
+        dockToggle.addEventListener("pointercancel", function (e) {
+          endDockDrag(e);
+          dockDrag = null;
+        });
+        dockToggle.addEventListener("click", function () {
+          if (dockDrag && dockDrag.moved) {
+            dockDrag = null; // a drag is not a tap
+            return;
+          }
+          dockDrag = null;
+          setDockOpen(dockPanel.classList.contains("hidden"));
+        });
+        document.getElementById("dkKb").addEventListener("click", function () {
+          kbToggle.click();
+          this.setAttribute("aria-pressed", kbToggle.getAttribute("aria-pressed"));
+        });
+        document.getElementById("dkEsc").addEventListener("click", function () {
+          sendKeyMods("esc");
+        });
+        document.getElementById("dkRot").addEventListener("click", toggleRotate);
+        document.getElementById("dkFit").addEventListener("click", viewFit);
+        document.getElementById("dk11").addEventListener("click", viewActual);
+        document.getElementById("dkCenter").addEventListener("click", viewRecenter);
+        document.getElementById("dkBars").addEventListener("click", function () {
+          setImmersive(!immersiveActive);
+        });
+        document.getElementById("dkSet").addEventListener("click", function () {
+          settingsPanel.classList.remove("hidden");
+        });
+
         /* Map a client-space (CSS px) point to normalized [0,1] screen coords,
          * clamped, based on the canvas's current displayed rect. */
         function mapPoint(clientX, clientY) {
-          var r = canvas.getBoundingClientRect();
-          var x = r.width > 0 ? (clientX - r.left) / r.width : 0;
-          var y = r.height > 0 ? (clientY - r.top) / r.height : 0;
+          var p = toLayer(clientX, clientY);
+          return mapLayer(p.x, p.y);
+        }
+        /* Same, from a point already in layer coordinates. Computed from the
+         * base rect + view transform (not getBoundingClientRect) so it is
+         * independent of the layer's rotation. */
+        function mapLayer(lx, ly) {
+          var b = getBaseRect();
+          var w = b.width * viewScale,
+            h = b.height * viewScale;
+          var x = w > 0 ? (lx - b.left - viewTx) / w : 0;
+          var y = h > 0 ? (ly - b.top - viewTy) / h : 0;
           if (x < 0) x = 0;
           else if (x > 1) x = 1;
           if (y < 0) y = 0;
@@ -1212,15 +1878,18 @@
          * Input message senders
          * ========================================================================= */
         function sendMove(n) {
+          lastPointerNorm = n;
           sendJSON({ t: "move", x: n.x, y: n.y });
         }
         function sendDown(n, button) {
+          lastPointerNorm = n;
           sendJSON({ t: "down", x: n.x, y: n.y, button: button });
         }
         function sendUp(n, button) {
           sendJSON({ t: "up", x: n.x, y: n.y, button: button });
         }
         function sendClick(n, button, dbl) {
+          lastPointerNorm = n;
           sendJSON({
             t: "click",
             x: n.x,
@@ -1271,6 +1940,10 @@
           });
         }
 
+        /* A touch's position in layer coordinates (the only place touches are read). */
+        function lp(t) {
+          return toLayer(t.clientX, t.clientY);
+        }
         function touchDist(t0, t1) {
           var dx = t0.clientX - t1.clientX,
             dy = t0.clientY - t1.clientY;
@@ -1399,14 +2072,67 @@
           if (e.touches.length > 0 && !lockNewGestures) beginGesture(e.touches);
         }
 
+        /* Pan/Click toggle (persisted, default Click = original behaviour).
+         * In Pan, one finger only moves the view and never sends input;
+         * two-finger gestures are unchanged. */
+        var NAV_KEY = "mla_nav";
+        var navPan = localStorage.getItem(NAV_KEY) === "pan";
+        var dkMode = document.getElementById("dkMode");
+        function renderNavMode() {
+          dkMode.textContent = navPan ? "Pan" : "Click";
+          dkMode.setAttribute("aria-pressed", navPan ? "true" : "false");
+        }
+        dkMode.addEventListener("click", function () {
+          navPan = !navPan;
+          try {
+            localStorage.setItem(NAV_KEY, navPan ? "pan" : "click");
+          } catch (e) {}
+          renderNavMode();
+        });
+        renderNavMode();
+
+        /* Edge auto-pan while dragging at zoom > 1: nudge the view toward the
+         * edge the finger is near and resend the cursor each tick so the
+         * dragged object keeps following. */
+        var EDGE_ZONE = 40,
+          EDGE_MAX_STEP = 14;
+        var edgeRaf = 0;
+        function edgeTick() {
+          edgeRaf = 0;
+          var g = gesture;
+          if (!g || g.mode !== "single" || !g.dragging || viewScale <= VIEW_MIN_SCALE)
+            return;
+          var sr = getBaseRect().stageRect;
+          function push(v, lo, hi) {
+            if (v < lo + EDGE_ZONE) return Math.min(1, (lo + EDGE_ZONE - v) / EDGE_ZONE) * EDGE_MAX_STEP;
+            if (v > hi - EDGE_ZONE) return -Math.min(1, (v - (hi - EDGE_ZONE)) / EDGE_ZONE) * EDGE_MAX_STEP;
+            return 0;
+          }
+          var ox = viewTx,
+            oy = viewTy;
+          viewTx += push(g.lastL.x, sr.left, sr.right);
+          viewTy += push(g.lastL.y, sr.top, sr.bottom);
+          clampView();
+          if (viewTx !== ox || viewTy !== oy) {
+            applyViewTransform();
+            g.lastNorm = mapLayer(g.lastL.x, g.lastL.y);
+            sendMove(g.lastNorm);
+          }
+          edgeRaf = requestAnimationFrame(edgeTick);
+        }
+
         function beginGesture(touches) {
-          if (touches.length === 1) {
-            var t = touches[0];
-            var norm = mapPoint(t.clientX, t.clientY);
+          if (touches.length === 1 && navPan) {
+            var pp = lp(touches[0]);
+            gesture = { mode: "pan", lastX: pp.x, lastY: pp.y };
+          } else if (touches.length === 1) {
+            var p0 = lp(touches[0]);
+            var norm = mapLayer(p0.x, p0.y);
             var g = {
               mode: "single",
-              startClientX: t.clientX,
-              startClientY: t.clientY,
+              // start*/last* coordinates below are LAYER coordinates
+              startClientX: p0.x,
+              startClientY: p0.y,
               startNorm: norm,
               lastNorm: norm,
               dragging: false,
@@ -1424,8 +2150,10 @@
             lockNewGestures = true;
             var t0 = touches[0],
               t1 = touches[1];
-            var cx = (t0.clientX + t1.clientX) / 2,
-              cy = (t0.clientY + t1.clientY) / 2;
+            var q0 = lp(t0),
+              q1 = lp(t1);
+            var cx = (q0.x + q1.x) / 2,
+              cy = (q0.y + q1.y) / 2;
             var dist0 = touchDist(t0, t1);
             gesture = {
               mode: "two",
@@ -1436,8 +2164,8 @@
               moved: false,
               accumDy: 0,
               accumDx: 0,
-              startNorm: mapPoint(cx, cy),
-              curNorm: mapPoint(cx, cy),
+              startNorm: mapLayer(cx, cy),
+              curNorm: mapLayer(cx, cy),
               initialDist: dist0,
               lastDist: dist0,
               pendingCX: null,
@@ -1451,11 +2179,23 @@
         }
 
         function updateGesture(touches) {
-          if (gesture.mode === "single") {
+          if (gesture.mode === "pan") {
+            var pt = touches[0];
+            if (!pt) return;
+            var pq = lp(pt);
+            viewTx += pq.x - gesture.lastX;
+            viewTy += pq.y - gesture.lastY;
+            gesture.lastX = pq.x;
+            gesture.lastY = pq.y;
+            clampView();
+            applyViewTransform();
+          } else if (gesture.mode === "single") {
             var t = touches[0];
             if (!t) return;
-            var dx = t.clientX - gesture.startClientX,
-              dy = t.clientY - gesture.startClientY;
+            var tp = lp(t);
+            gesture.lastL = tp;
+            var dx = tp.x - gesture.startClientX,
+              dy = tp.y - gesture.startClientY;
             var dist = Math.sqrt(dx * dx + dy * dy);
             if (
               !gesture.dragging &&
@@ -1465,17 +2205,20 @@
               gesture.dragging = true;
               clearTimeout(gesture.longPressTimer);
               sendDown(gesture.startNorm, "left");
+              if (!edgeRaf) edgeRaf = requestAnimationFrame(edgeTick);
             }
             if (gesture.dragging) {
-              gesture.lastNorm = mapPoint(t.clientX, t.clientY);
+              gesture.lastNorm = mapLayer(tp.x, tp.y);
               queueMove(gesture.lastNorm);
             }
           } else if (gesture.mode === "two") {
             var t0 = touches[0],
               t1 = touches[1];
             if (!t0 || !t1) return;
-            var cx = (t0.clientX + t1.clientX) / 2,
-              cy = (t0.clientY + t1.clientY) / 2;
+            var r0 = lp(t0),
+              r1 = lp(t1);
+            var cx = (r0.x + r1.x) / 2,
+              cy = (r0.y + r1.y) / 2;
             var dist = touchDist(t0, t1);
             var ddx = cx - gesture.startClientX,
               ddy = cy - gesture.startClientY;
@@ -1500,7 +2243,7 @@
               gesture.pendingCX = cx;
               gesture.pendingCY = cy;
               gesture.pendingDist = dist;
-              gesture.curNorm = mapPoint(cx, cy);
+              gesture.curNorm = mapLayer(cx, cy);
               queueZoomPanTick();
             } else if (gesture.kind === "scroll") {
               // Natural-scroll convention: fingers moving up => content scrolls down (dy > 0).
@@ -1508,14 +2251,14 @@
               gesture.accumDx += gesture.lastCX - cx;
               gesture.lastCX = cx;
               gesture.lastCY = cy;
-              gesture.curNorm = mapPoint(cx, cy);
+              gesture.curNorm = mapLayer(cx, cy);
               queueScrollTick();
             } else {
               // Still undetermined: just track latest centroid/distance so
               // whichever classification wins starts from continuity.
               gesture.lastCX = cx;
               gesture.lastCY = cy;
-              gesture.curNorm = mapPoint(cx, cy);
+              gesture.curNorm = mapLayer(cx, cy);
             }
           }
         }
@@ -1596,6 +2339,75 @@
         /* =========================================================================
          * Preset toolbar & quick keys
          * ========================================================================= */
+        /* Sticky modifiers: tap Ctrl/Alt/Shift/Win to arm, the next key (a
+         * button, or a soft/hardware keyboard key) goes out as ONE existing
+         * "combo" message with the armed modifiers, then they disarm. Armed
+         * modifiers are also cleared on disconnect and when the page hides, so
+         * one can never be left stuck. */
+        var MOD_ORDER = ["ctrl", "alt", "shift", "win"];
+        var armedMods = {};
+        function renderMods() {
+          Array.prototype.forEach.call(
+            document.querySelectorAll("[data-mod]"),
+            function (b) {
+              b.setAttribute(
+                "aria-pressed",
+                armedMods[b.getAttribute("data-mod")] ? "true" : "false",
+              );
+            },
+          );
+        }
+        function armedList() {
+          return MOD_ORDER.filter(function (m) {
+            return armedMods[m];
+          });
+        }
+        function takeMods() {
+          var out = armedList();
+          if (out.length) {
+            armedMods = {};
+            renderMods();
+          }
+          return out;
+        }
+        function clearMods() {
+          armedMods = {};
+          renderMods();
+        }
+        Array.prototype.forEach.call(
+          document.querySelectorAll("[data-mod]"),
+          function (b) {
+            b.addEventListener("click", function () {
+              var m = b.getAttribute("data-mod");
+              armedMods[m] = !armedMods[m];
+              renderMods();
+            });
+          },
+        );
+        document.addEventListener("visibilitychange", function () {
+          if (document.hidden) clearMods();
+        });
+        /* A named key, with any armed modifiers folded into one combo. */
+        function sendKeyMods(key) {
+          var mods = takeMods();
+          if (mods.length) sendJSON({ t: "combo", keys: mods.concat([key]) });
+          else sendJSON({ t: "key", key: key });
+        }
+
+        var fkeysRow = document.getElementById("fkeys");
+        for (var fi = 1; fi <= 12; fi++) {
+          var fb = document.createElement("button");
+          fb.type = "button";
+          fb.className = "qkbtn";
+          fb.setAttribute("data-key", "f" + fi);
+          fb.textContent = "F" + fi;
+          fkeysRow.appendChild(fb);
+        }
+        document.getElementById("fnToggle").addEventListener("click", function () {
+          var show = fkeysRow.classList.toggle("hidden") === false;
+          this.setAttribute("aria-pressed", show ? "true" : "false");
+        });
+
         Array.prototype.forEach.call(
           document.querySelectorAll("[data-preset]"),
           function (btn) {
@@ -1608,7 +2420,7 @@
           document.querySelectorAll("[data-key]"),
           function (btn) {
             btn.addEventListener("click", function () {
-              sendJSON({ t: "key", key: btn.getAttribute("data-key") });
+              sendKeyMods(btn.getAttribute("data-key"));
             });
           },
         );
@@ -1618,7 +2430,9 @@
             btn.addEventListener("click", function () {
               sendJSON({
                 t: "combo",
-                keys: btn.getAttribute("data-combo").split(","),
+                keys: takeMods().concat(
+                  btn.getAttribute("data-combo").split(","),
+                ),
               });
             });
           },
@@ -1811,7 +2625,7 @@
         }
 
         kbInput.addEventListener("keydown", function (e) {
-          var mods = [];
+          var mods = armedList(); // armed here, disarmed only if a combo is sent
           if (e.ctrlKey) mods.push("ctrl");
           if (e.altKey) mods.push("alt");
           if (e.shiftKey) mods.push("shift");
@@ -1820,6 +2634,7 @@
           var named = NAMED_KEYS[e.key];
           if (named) {
             e.preventDefault();
+            clearMods();
             if (mods.length)
               sendJSON({ t: "combo", keys: mods.concat([named]) });
             else sendJSON({ t: "key", key: named });
@@ -1832,6 +2647,7 @@
             e.key.length === 1
           ) {
             e.preventDefault();
+            clearMods();
             sendJSON({ t: "combo", keys: mods.concat([e.key.toLowerCase()]) });
             resetKbField();
             return;
@@ -1850,6 +2666,11 @@
           }
           if (v.charAt(0) === KB_SENTINEL) {
             var typed = v.slice(1).split(KB_SENTINEL).join("");
+            var am = typed.length > 0 ? takeMods() : [];
+            if (am.length) {
+              sendJSON({ t: "combo", keys: am.concat([typed.charAt(0).toLowerCase()]) });
+              typed = typed.slice(1);
+            }
             if (typed.length > 0) sendJSON({ t: "text", text: typed });
             resetKbField();
           } else {
@@ -1942,6 +2763,74 @@
         });
 
         /* =========================================================================
+         * Keep-awake (Screen Wake Lock). Persisted intent; re-acquired when the
+         * page becomes visible again (the browser releases it on hide). The API
+         * only exists in secure contexts, so over plain http:// on a LAN it is
+         * usually missing: say so. The Android wrapper already keeps the screen
+         * on, so there the row is hidden and no "unavailable" message is shown.
+         * ========================================================================= */
+        var WAKE_KEY = "mla_wake";
+        var wakeWanted = localStorage.getItem(WAKE_KEY) === "1";
+        var wakeSentinel = null;
+        var wakeBtn = document.getElementById("wakeBtn");
+        var wakeNote = document.getElementById("wakeNote");
+        function wakeSupported() {
+          return !!(navigator.wakeLock && navigator.wakeLock.request);
+        }
+        function renderWake(msg) {
+          wakeBtn.textContent =
+            "Keep screen awake: " + (wakeWanted ? "on" : "off");
+          wakeBtn.setAttribute("aria-pressed", wakeWanted ? "true" : "false");
+          wakeNote.textContent = msg || "";
+          wakeNote.classList.toggle("hidden", !msg);
+        }
+        function acquireWake() {
+          if (!wakeWanted || wakeSentinel || document.hidden) return;
+          navigator.wakeLock
+            .request("screen")
+            .then(function (sentinel) {
+              wakeSentinel = sentinel;
+              sentinel.addEventListener("release", function () {
+                if (wakeSentinel === sentinel) wakeSentinel = null;
+              });
+              renderWake("");
+            })
+            .catch(function () {
+              renderWake("The browser refused to keep the screen awake.");
+            });
+        }
+        function releaseWake() {
+          var s = wakeSentinel;
+          wakeSentinel = null;
+          if (s) s.release().catch(function () {});
+        }
+        if (navigator.userAgent.indexOf("MLARemoteApp") !== -1) {
+          document.getElementById("wakeRow").classList.add("hidden");
+          wakeWanted = false;
+        } else if (!wakeSupported()) {
+          wakeBtn.disabled = true;
+          wakeWanted = false;
+          renderWake(
+            "Not available here: browsers only allow keep-awake over HTTPS or localhost. Change your phone's screen timeout instead.",
+          );
+        } else {
+          wakeBtn.addEventListener("click", function () {
+            wakeWanted = !wakeWanted;
+            try {
+              localStorage.setItem(WAKE_KEY, wakeWanted ? "1" : "0");
+            } catch (e) {}
+            renderWake("");
+            if (wakeWanted) acquireWake();
+            else releaseWake();
+          });
+          document.addEventListener("visibilitychange", function () {
+            if (!document.hidden) acquireWake();
+          });
+          renderWake("");
+          acquireWake();
+        }
+
+        /* =========================================================================
          * "Install Android app" affordance — hidden inside the WebView wrapper
          * app (identified by its UA string) and when already running as an
          * installed standalone PWA, since neither needs the .apk link.
@@ -1965,7 +2854,7 @@
         /* =========================================================================
          * Boot
          * ========================================================================= */
-        fitCanvas();
+        layoutLayer();
         connect();
       })();
     </script>
