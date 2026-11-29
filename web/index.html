@@ -68,6 +68,16 @@
         padding-bottom: env(safe-area-inset-bottom);
       }
 
+      /* Rotated layer (CSS fallback rotation). JS sets width/height/transform
+         from the live viewport; every touch consumer goes through toLayer(). */
+      #app.rot {
+        inset: auto;
+        top: 0;
+        left: 0;
+        padding: 0; /* shortcut: safe-area insets are in the unrotated frame, ignored when rotated */
+        transform-origin: 0 0;
+      }
+
       /* ---------- top status bar ---------- */
       #topbar {
         flex: 0 0 auto;
@@ -542,6 +552,15 @@
           1:1
         </button>
         <button
+          id="rotateBtn"
+          class="iconbtn"
+          aria-pressed="false"
+          aria-label="Rotate screen"
+          title="Rotate screen"
+        >
+          &#10227;
+        </button>
+        <button
           id="kbToggle"
           class="iconbtn"
           aria-pressed="false"
@@ -622,20 +641,6 @@
           <div id="ccMore" class="scrollstrip hidden"></div>
         </div>
       </div>
-    </div>
-
-    <!-- hidden field used solely to raise the mobile soft keyboard and capture text -->
-    <input
-      id="kbInput"
-      type="text"
-      autocapitalize="off"
-      autocorrect="off"
-      autocomplete="off"
-      spellcheck="false"
-      inputmode="text"
-      enterkeyhint="enter"
-    />
-
     <div id="settings" class="hidden">
       <div class="panel">
         <h2>Settings</h2>
@@ -688,6 +693,20 @@
         <button id="closeSettings">Close</button>
       </div>
     </div>
+    </div>
+
+    <!-- hidden field used solely to raise the mobile soft keyboard and capture text -->
+    <input
+      id="kbInput"
+      type="text"
+      autocapitalize="off"
+      autocorrect="off"
+      autocomplete="off"
+      spellcheck="false"
+      inputmode="text"
+      enterkeyhint="enter"
+    />
+
 
     <script>
       (function () {
@@ -750,6 +769,8 @@
         var ccMoreToggle = document.getElementById("ccMoreToggle");
         var zoomResetBtn = document.getElementById("zoomResetBtn");
         var installBanner = document.getElementById("installBanner");
+        var appEl = document.getElementById("app");
+        var rotateBtn = document.getElementById("rotateBtn");
 
         /* =========================================================================
          * Service worker (PWA shell) — best-effort, never block the page on it
@@ -1035,8 +1056,8 @@
          * The canvas element's CSS box IS the displayed image rect (no extra
          * offset math needed) — we size canvas.style.width/height to the fitted
          * box and center it in #stage via flexbox; #stage's own background shows
-         * through as the letterbox bars. Input mapping then just reads
-         * canvas.getBoundingClientRect().
+         * through as the letterbox bars. Input mapping goes through the
+         * coordinate layer (toLayer / mapLayer), not the canvas client rect.
          * ========================================================================= */
         function layoutCanvas() {
           if (streamInfo && streamInfo.sw && streamInfo.sh) {
@@ -1050,6 +1071,148 @@
           }
           fitCanvas();
         }
+
+        /* =========================================================================
+         * Coordinate layer
+         *
+         * #app is the "layer". When the viewport is portrait and the user wants
+         * landscape (and the orientation lock did not already make it landscape),
+         * #app is sized innerHeight x innerWidth and CSS-rotated 90/270 degrees.
+         * ALL view math (base rect, clamp, pinch, pan, scroll, minimap, dock,
+         * edge auto-pan) runs in the layer's own unrotated coordinates. Raw
+         * client coordinates are converted exactly once, with toLayer(), at the
+         * edge where a touch/pointer event is read.
+         *
+         * The persisted value is the INTENT (0/90/270). The applied rotation is
+         * derived from live state on every resize/orientation/fullscreen event,
+         * so a successful orientation lock can never double-rotate.
+         * ========================================================================= */
+        var ROT_KEY = "mla_rot";
+        var rotIntent = (function () {
+          var v = +localStorage.getItem(ROT_KEY);
+          return v === 90 || v === 270 ? v : 0;
+        })();
+        var rotDeg = 0,
+          vpW = window.innerWidth,
+          vpH = window.innerHeight,
+          layerW = vpW,
+          layerH = vpH;
+        var layerListeners = [];
+
+        function toLayer(cx, cy) {
+          if (rotDeg === 90) return { x: cy, y: vpW - cx };
+          if (rotDeg === 270) return { x: vpH - cy, y: cx };
+          return { x: cx, y: cy };
+        }
+        function toLayerDelta(dx, dy) {
+          if (rotDeg === 90) return { x: dy, y: -dx };
+          if (rotDeg === 270) return { x: -dy, y: dx };
+          return { x: dx, y: dy };
+        }
+        /* Bounding box of an element expressed in layer coordinates. */
+        function layerRect(el) {
+          var r = el.getBoundingClientRect();
+          var a = toLayer(r.left, r.top),
+            b = toLayer(r.right, r.bottom);
+          var l = Math.min(a.x, b.x),
+            t = Math.min(a.y, b.y),
+            rr = Math.max(a.x, b.x),
+            bb = Math.max(a.y, b.y);
+          return {
+            left: l,
+            top: t,
+            right: rr,
+            bottom: bb,
+            width: rr - l,
+            height: bb - t,
+          };
+        }
+
+        function layoutLayer() {
+          vpW = window.innerWidth;
+          vpH = window.innerHeight;
+          var want = rotIntent && vpH > vpW ? rotIntent : 0;
+          rotDeg = want;
+          if (want) {
+            layerW = vpH;
+            layerH = vpW;
+            appEl.classList.add("rot");
+            appEl.style.width = layerW + "px";
+            appEl.style.height = layerH + "px";
+            appEl.style.transform =
+              want === 90
+                ? "translate(" + vpW + "px,0) rotate(90deg)"
+                : "translate(0," + vpH + "px) rotate(-90deg)";
+          } else {
+            layerW = vpW;
+            layerH = vpH;
+            appEl.classList.remove("rot");
+            appEl.style.width = "";
+            appEl.style.height = "";
+            appEl.style.transform = "";
+          }
+          rotateBtn.setAttribute("aria-pressed", rotIntent ? "true" : "false");
+          fitCanvas();
+          layerListeners.forEach(function (fn) {
+            fn();
+          });
+        }
+
+        function isAppWrapper() {
+          return navigator.userAgent.indexOf("MLARemoteApp") !== -1;
+        }
+
+        /* One tap: 0 -> 90 -> 270 -> 0. Landscape is the useful target for a
+         * laptop screen; the second step flips which side the phone's top
+         * points to. Tries fullscreen + orientation lock first (not in the
+         * Android wrapper, whose WebView has no element fullscreen); when that
+         * is unavailable the CSS rotation applies. */
+        var enteredFs = false;
+        function toggleRotate() {
+          rotIntent = rotIntent === 0 ? 90 : rotIntent === 90 ? 270 : 0;
+          try {
+            localStorage.setItem(ROT_KEY, String(rotIntent));
+          } catch (e) {}
+          if (rotIntent === 90) tryOrientationLock();
+          else if (rotIntent === 0) releaseOrientationLock();
+          layoutLayer();
+        }
+        function tryOrientationLock() {
+          var so = screen.orientation;
+          if (!so || !so.lock || isAppWrapper()) return;
+          var de = document.documentElement;
+          var p =
+            !document.fullscreenElement && de.requestFullscreen
+              ? de.requestFullscreen().then(function () {
+                  enteredFs = true;
+                })
+              : Promise.resolve();
+          p.then(function () {
+            return so.lock("landscape");
+          }).catch(function () {
+            /* unsupported (iOS, desktop, WebView): CSS rotation stays in effect */
+          });
+        }
+        function releaseOrientationLock() {
+          try {
+            if (screen.orientation && screen.orientation.unlock)
+              screen.orientation.unlock();
+          } catch (e) {}
+          if (enteredFs && document.fullscreenElement && document.exitFullscreen) {
+            document.exitFullscreen().catch(function () {});
+          }
+          enteredFs = false;
+        }
+        rotateBtn.addEventListener("click", toggleRotate);
+        ["resize", "orientationchange", "fullscreenchange"].forEach(function (n) {
+          (n === "fullscreenchange" ? document : window).addEventListener(
+            n,
+            function () {
+              layoutLayer();
+              setTimeout(layoutLayer, 300); // some browsers report stale sizes briefly
+            },
+          );
+        });
 
         function fitCanvas() {
           var cw = stage.clientWidth,
@@ -1071,9 +1234,8 @@
         /* =========================================================================
          * Pinch-zoom / pan view state (client-side only — never moves the
          * remote cursor). Applied as an ADDITIONAL CSS transform layered on top
-         * of the base letterbox fit set above. Because canvas.getBoundingClientRect()
-         * reflects CSS transforms, mapPoint() (used by all touch handling) keeps
-         * mapping taps to the correct screen point with no extra math needed here.
+         * of the base letterbox fit set above. mapLayer() inverts this transform
+         * (base rect + viewTx/viewTy/viewScale) in layer coordinates.
          * ========================================================================= */
         var viewScale = 1,
           viewTx = 0,
@@ -1083,7 +1245,7 @@
          * flex-centered layout in #stage. Transform doesn't affect layout, so
          * this stays valid regardless of the current viewScale/viewTx/viewTy. */
         function getBaseRect() {
-          var stageRect = stage.getBoundingClientRect();
+          var stageRect = layerRect(stage);
           var dw = parseFloat(canvas.style.width) || canvas.width || 1;
           var dh = parseFloat(canvas.style.height) || canvas.height || 1;
           return {
@@ -1198,9 +1360,18 @@
         /* Map a client-space (CSS px) point to normalized [0,1] screen coords,
          * clamped, based on the canvas's current displayed rect. */
         function mapPoint(clientX, clientY) {
-          var r = canvas.getBoundingClientRect();
-          var x = r.width > 0 ? (clientX - r.left) / r.width : 0;
-          var y = r.height > 0 ? (clientY - r.top) / r.height : 0;
+          var p = toLayer(clientX, clientY);
+          return mapLayer(p.x, p.y);
+        }
+        /* Same, from a point already in layer coordinates. Computed from the
+         * base rect + view transform (not getBoundingClientRect) so it is
+         * independent of the layer's rotation. */
+        function mapLayer(lx, ly) {
+          var b = getBaseRect();
+          var w = b.width * viewScale,
+            h = b.height * viewScale;
+          var x = w > 0 ? (lx - b.left - viewTx) / w : 0;
+          var y = h > 0 ? (ly - b.top - viewTy) / h : 0;
           if (x < 0) x = 0;
           else if (x > 1) x = 1;
           if (y < 0) y = 0;
@@ -1271,6 +1442,10 @@
           });
         }
 
+        /* A touch's position in layer coordinates (the only place touches are read). */
+        function lp(t) {
+          return toLayer(t.clientX, t.clientY);
+        }
         function touchDist(t0, t1) {
           var dx = t0.clientX - t1.clientX,
             dy = t0.clientY - t1.clientY;
@@ -1401,12 +1576,13 @@
 
         function beginGesture(touches) {
           if (touches.length === 1) {
-            var t = touches[0];
-            var norm = mapPoint(t.clientX, t.clientY);
+            var p0 = lp(touches[0]);
+            var norm = mapLayer(p0.x, p0.y);
             var g = {
               mode: "single",
-              startClientX: t.clientX,
-              startClientY: t.clientY,
+              // start*/last* coordinates below are LAYER coordinates
+              startClientX: p0.x,
+              startClientY: p0.y,
               startNorm: norm,
               lastNorm: norm,
               dragging: false,
@@ -1424,8 +1600,10 @@
             lockNewGestures = true;
             var t0 = touches[0],
               t1 = touches[1];
-            var cx = (t0.clientX + t1.clientX) / 2,
-              cy = (t0.clientY + t1.clientY) / 2;
+            var q0 = lp(t0),
+              q1 = lp(t1);
+            var cx = (q0.x + q1.x) / 2,
+              cy = (q0.y + q1.y) / 2;
             var dist0 = touchDist(t0, t1);
             gesture = {
               mode: "two",
@@ -1436,8 +1614,8 @@
               moved: false,
               accumDy: 0,
               accumDx: 0,
-              startNorm: mapPoint(cx, cy),
-              curNorm: mapPoint(cx, cy),
+              startNorm: mapLayer(cx, cy),
+              curNorm: mapLayer(cx, cy),
               initialDist: dist0,
               lastDist: dist0,
               pendingCX: null,
@@ -1454,8 +1632,9 @@
           if (gesture.mode === "single") {
             var t = touches[0];
             if (!t) return;
-            var dx = t.clientX - gesture.startClientX,
-              dy = t.clientY - gesture.startClientY;
+            var tp = lp(t);
+            var dx = tp.x - gesture.startClientX,
+              dy = tp.y - gesture.startClientY;
             var dist = Math.sqrt(dx * dx + dy * dy);
             if (
               !gesture.dragging &&
@@ -1467,15 +1646,17 @@
               sendDown(gesture.startNorm, "left");
             }
             if (gesture.dragging) {
-              gesture.lastNorm = mapPoint(t.clientX, t.clientY);
+              gesture.lastNorm = mapLayer(tp.x, tp.y);
               queueMove(gesture.lastNorm);
             }
           } else if (gesture.mode === "two") {
             var t0 = touches[0],
               t1 = touches[1];
             if (!t0 || !t1) return;
-            var cx = (t0.clientX + t1.clientX) / 2,
-              cy = (t0.clientY + t1.clientY) / 2;
+            var r0 = lp(t0),
+              r1 = lp(t1);
+            var cx = (r0.x + r1.x) / 2,
+              cy = (r0.y + r1.y) / 2;
             var dist = touchDist(t0, t1);
             var ddx = cx - gesture.startClientX,
               ddy = cy - gesture.startClientY;
@@ -1500,7 +1681,7 @@
               gesture.pendingCX = cx;
               gesture.pendingCY = cy;
               gesture.pendingDist = dist;
-              gesture.curNorm = mapPoint(cx, cy);
+              gesture.curNorm = mapLayer(cx, cy);
               queueZoomPanTick();
             } else if (gesture.kind === "scroll") {
               // Natural-scroll convention: fingers moving up => content scrolls down (dy > 0).
@@ -1508,14 +1689,14 @@
               gesture.accumDx += gesture.lastCX - cx;
               gesture.lastCX = cx;
               gesture.lastCY = cy;
-              gesture.curNorm = mapPoint(cx, cy);
+              gesture.curNorm = mapLayer(cx, cy);
               queueScrollTick();
             } else {
               // Still undetermined: just track latest centroid/distance so
               // whichever classification wins starts from continuity.
               gesture.lastCX = cx;
               gesture.lastCY = cy;
-              gesture.curNorm = mapPoint(cx, cy);
+              gesture.curNorm = mapLayer(cx, cy);
             }
           }
         }
@@ -1965,7 +2146,7 @@
         /* =========================================================================
          * Boot
          * ========================================================================= */
-        fitCanvas();
+        layoutLayer();
         connect();
       })();
     </script>
