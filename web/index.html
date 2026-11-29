@@ -846,6 +846,10 @@
           <button id="reconnectBtn">Reconnect</button>
           <button id="forgetPinBtn">Forget PIN</button>
         </div>
+        <div id="wakeRow" class="settings-row">
+          <button id="wakeBtn" aria-pressed="false">Keep screen awake: off</button>
+        </div>
+        <div id="wakeNote" class="stats hidden"></div>
         <div class="stats">
           Measured FPS: <span id="statFps">0</span> &middot; Last frame:
           <span id="statKb">0</span> KB
@@ -2757,6 +2761,74 @@
             forgetPinBtn.textContent = "Forget PIN";
           }, 1200);
         });
+
+        /* =========================================================================
+         * Keep-awake (Screen Wake Lock). Persisted intent; re-acquired when the
+         * page becomes visible again (the browser releases it on hide). The API
+         * only exists in secure contexts, so over plain http:// on a LAN it is
+         * usually missing: say so. The Android wrapper already keeps the screen
+         * on, so there the row is hidden and no "unavailable" message is shown.
+         * ========================================================================= */
+        var WAKE_KEY = "mla_wake";
+        var wakeWanted = localStorage.getItem(WAKE_KEY) === "1";
+        var wakeSentinel = null;
+        var wakeBtn = document.getElementById("wakeBtn");
+        var wakeNote = document.getElementById("wakeNote");
+        function wakeSupported() {
+          return !!(navigator.wakeLock && navigator.wakeLock.request);
+        }
+        function renderWake(msg) {
+          wakeBtn.textContent =
+            "Keep screen awake: " + (wakeWanted ? "on" : "off");
+          wakeBtn.setAttribute("aria-pressed", wakeWanted ? "true" : "false");
+          wakeNote.textContent = msg || "";
+          wakeNote.classList.toggle("hidden", !msg);
+        }
+        function acquireWake() {
+          if (!wakeWanted || wakeSentinel || document.hidden) return;
+          navigator.wakeLock
+            .request("screen")
+            .then(function (sentinel) {
+              wakeSentinel = sentinel;
+              sentinel.addEventListener("release", function () {
+                if (wakeSentinel === sentinel) wakeSentinel = null;
+              });
+              renderWake("");
+            })
+            .catch(function () {
+              renderWake("The browser refused to keep the screen awake.");
+            });
+        }
+        function releaseWake() {
+          var s = wakeSentinel;
+          wakeSentinel = null;
+          if (s) s.release().catch(function () {});
+        }
+        if (navigator.userAgent.indexOf("MLARemoteApp") !== -1) {
+          document.getElementById("wakeRow").classList.add("hidden");
+          wakeWanted = false;
+        } else if (!wakeSupported()) {
+          wakeBtn.disabled = true;
+          wakeWanted = false;
+          renderWake(
+            "Not available here: browsers only allow keep-awake over HTTPS or localhost. Change your phone's screen timeout instead.",
+          );
+        } else {
+          wakeBtn.addEventListener("click", function () {
+            wakeWanted = !wakeWanted;
+            try {
+              localStorage.setItem(WAKE_KEY, wakeWanted ? "1" : "0");
+            } catch (e) {}
+            renderWake("");
+            if (wakeWanted) acquireWake();
+            else releaseWake();
+          });
+          document.addEventListener("visibilitychange", function () {
+            if (!document.hidden) acquireWake();
+          });
+          renderWake("");
+          acquireWake();
+        }
 
         /* =========================================================================
          * "Install Android app" affordance — hidden inside the WebView wrapper
