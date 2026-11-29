@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import hmac
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -135,6 +137,9 @@ class Config:
     chrome: str
     terminal: str
     claude: str
+    ntfy: Optional[str] = None          # full topic URL; acts as a password, never log it
+    notify_click: Optional[str] = None  # tap-to-open link, from config only
+    allow_hosts: tuple = ()             # extra Host names accepted for /ws browser connections
 
 
 @dataclass(eq=False)
@@ -174,6 +179,16 @@ class State:
         self.preset_lock = asyncio.Lock()  # serializes presets against the shared pynput controller
         self.auth_fails = {}          # per-IP brute-force throttle state, see handle_auth
         self.capture_task = None
+        self.http = None              # shared aiohttp.ClientSession for ntfy, created on startup
+        self.notify_tokens = NOTIFY_BURST  # token bucket for /notify
+        self.notify_stamp = time.monotonic()
+        self.notify_tasks = set()
+
+
+NOTIFY_BURST = 5          # token bucket: burst size, refilled at 1 token/s
+NOTIFY_MAX_BODY = 4096    # bytes
+NOTIFY_MAX_CHARS = 200
+NOTIFY_TIMEOUT = 5        # seconds, total, for the upstream ntfy request
 
 
 # ==========================================================================
@@ -658,7 +673,69 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
         await safe_send_json(client, {"t": "error", "msg": f"unknown message type: {t!r}"})
 
 
+def _split_hostport(netloc: str, default_port: int):
+    """(lowercase hostname without IPv6 brackets, port) or None if malformed."""
+    try:
+        u = urlsplit("//" + netloc)
+        return (u.hostname or ""), (u.port or default_port)
+    except ValueError:
+        return None
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def origin_rejection(request: web.Request) -> Optional[str]:
+    """Return a reason string if a browser-origin /ws request must be refused.
+
+    No Origin header means a non-browser client (tools, scripts): allowed.
+    With an Origin, its host:port must equal Host's, and Host must be an IP
+    literal, localhost, this machine's name, or listed via --allow-host. The
+    Host rule is what stops DNS rebinding, where Origin and Host both carry
+    the attacker's name and would otherwise match."""
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return None
+    try:
+        o = urlsplit(origin)
+        scheme = o.scheme.lower()
+    except ValueError:
+        return "malformed Origin"
+    if scheme not in ("http", "https") or not o.hostname:
+        return "Origin is not an http(s) origin"
+    default_port = 443 if scheme == "https" else 80
+    try:
+        o_hp = (o.hostname, o.port or default_port)
+    except ValueError:
+        return "malformed Origin"
+    h_hp = _split_hostport(request.headers.get("Host", ""), default_port)
+    if not h_hp or not h_hp[0]:
+        return "missing or malformed Host"
+    if o_hp != h_hp:
+        return "Origin does not match Host"
+    host = h_hp[0]
+    me = socket.gethostname().lower()
+    allowed = {"localhost", me, me.split(".")[0]} | set(request.app["cfg"].allow_hosts)
+    if not (_is_ip_literal(host) or host in allowed):
+        return "Host name is not allowed (see --allow-host)"
+    return None
+
+
 async def ws_handler(request: web.Request):
+    reason = origin_rejection(request)
+    if reason:
+        # Refused before the upgrade and before any PIN handling, so it never
+        # counts against the auth throttle.
+        log.warning(
+            "rejected /ws from %s: %s (Origin=%.100r Host=%.100r)",
+            request.remote, reason, request.headers.get("Origin"), request.headers.get("Host"),
+        )
+        raise web.HTTPForbidden(text="forbidden origin")
     # Control messages are tiny JSON; 64KiB is generous headroom while still
     # blocking someone from flooding us with multi-MB "frames" pretending to
     # be control text.
@@ -706,6 +783,93 @@ async def ws_handler(request: web.Request):
         log.info("client disconnected: %s", client.peer)
 
     return ws
+
+
+# ==========================================================================
+# POST /notify - forward a one-line message to ntfy (push to the owner's phone)
+#
+# Only for local scripts and hooks on this machine. The ntfy URL is a
+# password: it is never logged, printed, or echoed to the caller.
+# ==========================================================================
+def _peer_is_loopback(request: web.Request) -> bool:
+    peer = request.transport.get_extra_info("peername") if request.transport else None
+    if not peer:
+        return False
+    try:
+        ip = ipaddress.ip_address(str(peer[0]).split("%")[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+def _notify_forbidden(request: web.Request) -> Optional[str]:
+    if not _peer_is_loopback(request):
+        return "peer is not loopback"
+    if "Origin" in request.headers:
+        return "Origin header present"
+    for name in request.headers:
+        n = name.lower()
+        if n.startswith(("x-forwarded-", "tailscale-")) or n in ("forwarded", "x-real-ip"):
+            return "proxy header present"
+    if request.headers.get("X-Notify") != "1":
+        return "missing X-Notify header"
+    split = _split_hostport(request.headers.get("Host", ""), 80)
+    if not split or not (split[0] == "localhost" or (_is_ip_literal(split[0]) and ipaddress.ip_address(split[0]).is_loopback)):
+        return "Host is not a loopback name"
+    return None
+
+
+async def _send_ntfy(app: web.Application, text: str):
+    cfg: Config = app["cfg"]
+    state: State = app["state"]
+    headers = {"Click": cfg.notify_click} if cfg.notify_click else {}
+    try:
+        async with state.http.post(cfg.ntfy, data=text.encode("utf-8"), headers=headers, allow_redirects=False) as resp:
+            if resp.status >= 300:
+                log.warning("ntfy upstream returned HTTP %d", resp.status)
+    except Exception as e:
+        # Exception text from aiohttp embeds the URL (the secret): class name only.
+        log.warning("ntfy send failed: %s", type(e).__name__)
+
+
+async def handle_notify(request: web.Request):
+    app = request.app
+    cfg: Config = app["cfg"]
+    state: State = app["state"]
+    if not cfg.ntfy:
+        raise web.HTTPNotFound()
+    reason = _notify_forbidden(request)
+    if reason:
+        log.warning("rejected /notify: %s", reason)
+        raise web.HTTPForbidden(text="forbidden")
+
+    now = time.monotonic()
+    state.notify_tokens = min(NOTIFY_BURST, state.notify_tokens + (now - state.notify_stamp))
+    state.notify_stamp = now
+    if state.notify_tokens < 1:
+        raise web.HTTPTooManyRequests(text="slow down")
+    state.notify_tokens -= 1
+
+    if (request.content_length or 0) > NOTIFY_MAX_BODY:
+        raise web.HTTPRequestEntityTooLarge(max_size=NOTIFY_MAX_BODY, actual_size=request.content_length)
+    body = b""
+    while len(body) <= NOTIFY_MAX_BODY:
+        chunk = await request.content.read(NOTIFY_MAX_BODY + 1 - len(body))
+        if not chunk:
+            break
+        body += chunk
+    if len(body) > NOTIFY_MAX_BODY:
+        raise web.HTTPRequestEntityTooLarge(max_size=NOTIFY_MAX_BODY, actual_size=len(body))
+    text = " ".join(body.decode("utf-8", errors="replace").split())[:NOTIFY_MAX_CHARS]
+    if not text:
+        raise web.HTTPBadRequest(text="empty message")
+
+    task = asyncio.get_event_loop().create_task(_send_ntfy(app, text))
+    state.notify_tasks.add(task)
+    task.add_done_callback(state.notify_tasks.discard)
+    return web.Response(status=202, text="queued")
 
 
 # ==========================================================================
@@ -780,12 +944,18 @@ def _on_capture_task_done(app: web.Application, task: "asyncio.Task"):
 
 
 async def on_startup(app: web.Application):
+    if app["cfg"].ntfy:
+        app["state"].http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=NOTIFY_TIMEOUT))
     _start_capture_task(app)
 
 
 async def on_cleanup(app: web.Application):
     state: State = app["state"]
     state.stop_event.set()
+    for t in list(state.notify_tasks):
+        t.cancel()
+    if state.http:
+        await state.http.close()
     task = state.capture_task
     if task:
         task.cancel()
@@ -814,6 +984,7 @@ def build_app(cfg: Config, ctl: InputController) -> web.Application:
     app.router.add_get("/icon.svg", handle_icon)
     app.router.add_get("/app.apk", handle_apk)
     app.router.add_get("/ws", ws_handler)
+    app.router.add_post("/notify", handle_notify)
     if web_dir.is_dir():
         # Fallback static route for any other assets (css/js/images) the web
         # client ships. Registered last so the explicit routes above win.
@@ -839,7 +1010,23 @@ def parse_args():
     p.add_argument("--chrome", default="chrome", help="app name typed to launch Chrome via the Start menu")
     p.add_argument("--terminal", default="wt", help="app name typed to launch a terminal via the Start menu")
     p.add_argument("--claude", default="claude", help="command typed inside the terminal to launch Claude")
+    p.add_argument("--ntfy", default=None, help="ntfy topic URL to enable POST /notify (default: env NTFY_URL). Treat it as a password.")
+    p.add_argument("--notify-click", default=None, help="URL opened when the notification is tapped (default: env NOTIFY_CLICK_URL)")
+    p.add_argument("--allow-host", action="append", default=None, metavar="NAME",
+                   help="extra Host name accepted for browser /ws connections, e.g. a MagicDNS name; repeatable (default: env ALLOW_HOSTS, comma separated)")
     return p.parse_args()
+
+
+def _http_url_or_exit(value: str, flag: str) -> str:
+    """Startup validation. The message never repeats the value (it may be a secret)."""
+    try:
+        u = urlsplit(value)
+        ok = u.scheme in ("http", "https") and bool(u.hostname)
+    except ValueError:
+        ok = False
+    if not ok or any(ord(c) < 32 or ord(c) > 126 for c in value):
+        sys.exit(f"{flag} must be an ASCII http:// or https:// URL")
+    return value
 
 
 def get_lan_ip() -> str:
@@ -865,6 +1052,7 @@ def print_banner(cfg: Config):
         f" PIN required:  {'yes' if cfg.pin else 'no'}",
         f" Monitor index: {cfg.monitor}    Stream width: {cfg.width}px    "
         f"FPS: {cfg.fps}    Quality: {cfg.quality}",
+        f" ntfy:          {'enabled' if cfg.ntfy else 'off'}",
         f" Input control: {'enabled' if PYNPUT_AVAILABLE else 'DISABLED (pynput unavailable)'}",
         "",
         f" Open on your phone:  http://{lan_ip}:{cfg.port}",
@@ -883,6 +1071,14 @@ def main():
     pin = args.pin if args.pin is not None else os.environ.get("ACCESS_PIN")
     pin = pin or None  # normalize "" to None
 
+    ntfy = args.ntfy or os.environ.get("NTFY_URL") or None
+    click = args.notify_click or os.environ.get("NOTIFY_CLICK_URL") or None
+    if ntfy:
+        ntfy = _http_url_or_exit(ntfy, "--ntfy / NTFY_URL")
+    if click:
+        click = _http_url_or_exit(click, "--notify-click / NOTIFY_CLICK_URL")
+    allow = args.allow_host if args.allow_host is not None else os.environ.get("ALLOW_HOSTS", "").split(",")
+
     cfg = Config(
         host=args.host,
         port=args.port,
@@ -894,6 +1090,9 @@ def main():
         chrome=args.chrome,
         terminal=args.terminal,
         claude=args.claude,
+        ntfy=ntfy,
+        notify_click=click,
+        allow_hosts=tuple(h.strip().lower() for h in allow if h.strip()),
     )
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
