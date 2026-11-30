@@ -26,7 +26,7 @@ Both `server/server.py` and `web/index.html` MUST implement this exactly. Do not
 {"t":"combo","keys":["ctrl","c"]}                  // modifiers held while final key tapped
 {"t":"text","text":"<string>"}                     // type a literal UTF-8 string
 {"t":"preset","id":"<preset id>"}                  // run a server macro (see PRESETS)
-{"t":"q","width":<int?>,"quality":<1..95?>,"fps":<1..30?>}   // adjust stream; any field optional
+{"t":"q","width":<int?>,"quality":<1..95?>,"fps":<1..30?>}   // adjust stream; any field optional. SHARED STREAM: when multiple clients are connected, a quality/fps/width change from one client changes the stream for all of them. The server does not maintain per-client streams.
 {"t":"ping"}
 ```
 

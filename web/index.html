@@ -114,6 +114,18 @@
         color: #8993a6;
         min-width: 52px;
       }
+      #lowPowerBadge {
+        font-size: 11px;
+        color: #ffa940;
+        background: rgba(255, 169, 64, 0.15);
+        padding: 2px 8px;
+        border-radius: 4px;
+        margin-left: 6px;
+        display: none;
+      }
+      #lowPowerBadge.visible {
+        display: inline-block;
+      }
       #topbar .spacer {
         flex: 1;
       }
@@ -668,6 +680,7 @@
       <div id="topbar">
         <span id="statusDot" class="dot amber" title="connecting"></span>
         <span id="fpsLabel">-- fps</span>
+        <span id="lowPowerBadge">Low-power (5 FPS)</span>
         <div class="spacer"></div>
         <button
           id="ccToggle"
@@ -825,6 +838,7 @@
           <button class="dockbtn" id="dkCenter" aria-label="Recenter on cursor">&#8982;</button>
           <button class="dockbtn" id="dkMode" aria-label="Touch mode: click or pan" aria-pressed="false">Click</button>
           <button class="dockbtn" id="dkBars" aria-label="Show or hide bars" aria-pressed="false">&#9974;</button>
+          <button class="dockbtn" id="dkLowPower" aria-label="Low-power mode" aria-pressed="false">&#128267;</button>
           <button class="dockbtn" data-mod="ctrl" aria-label="Ctrl, sticky" aria-pressed="false">Ctrl</button>
           <button class="dockbtn" data-mod="alt" aria-label="Alt, sticky" aria-pressed="false">Alt</button>
           <button class="dockbtn" data-mod="shift" aria-label="Shift, sticky" aria-pressed="false">Shift</button>
@@ -959,6 +973,8 @@
         var qQualityVal = document.getElementById("qQualityVal");
         var qFpsVal = document.getElementById("qFpsVal");
         var qWidthVal = document.getElementById("qWidthVal");
+        var lowPowerBadge = document.getElementById("lowPowerBadge");
+        var dkLowPowerBtn = document.getElementById("dkLowPower");
         var fullscreenBtn = document.getElementById("fullscreenBtn");
         var reconnectBtn = document.getElementById("reconnectBtn");
         var forgetPinBtn = document.getElementById("forgetPinBtn");
@@ -1080,6 +1096,8 @@
             setHint("Connecting…");
           authed = false;
           authRequiredSeen = false;
+          infoSeen = false; // Reset to allow applyServerQDefaults on reconnect
+          lowPowerNeedsRestore = false;
           try {
             ws = new WebSocket(WS_URL);
           } catch (e) {
@@ -1243,20 +1261,33 @@
 
         var slidersUserTouched = false;
         var infoSeen = false;
+        var lowPowerNeedsRestore = false;
 
         function applyServerQDefaults(q) {
           if (!q || slidersUserTouched) return;
           if (typeof q.quality === "number") {
             qQuality.value = q.quality;
             qQualityVal.textContent = qQuality.value;
+            // Store as normal value if not in low-power mode
+            if (!lowPowerActive) {
+              normalQuality = q.quality;
+            }
           }
           if (typeof q.fps === "number") {
             qFps.value = q.fps;
             qFpsVal.textContent = qFps.value;
+            // Store as normal value if not in low-power mode
+            if (!lowPowerActive) {
+              normalFps = q.fps;
+            }
           }
           if (typeof q.width === "number") {
             qWidth.value = q.width;
             qWidthVal.textContent = qWidth.value;
+            // Store as normal value if not in low-power mode
+            if (!lowPowerActive) {
+              normalWidth = q.width;
+            }
           }
         }
 
@@ -1269,6 +1300,13 @@
               if (!infoSeen) {
                 infoSeen = true;
                 applyServerQDefaults(msg.q);
+                // If low-power was stored, restore it after getting server defaults
+                if (lowPowerActive && !lowPowerNeedsRestore) {
+                  lowPowerNeedsRestore = true;
+                  setTimeout(function() {
+                    setLowPower(true);
+                  }, 100);
+                }
               }
               break;
             case "auth_required":
@@ -2784,6 +2822,81 @@
         qQualityVal.textContent = qQuality.value;
         qFpsVal.textContent = qFps.value;
         qWidthVal.textContent = qWidth.value;
+
+        /* =========================================================================
+         * Low-power mode
+         * ========================================================================= */
+        var LOW_POWER_KEY = "mla_lowpower";
+        var LOW_POWER_FPS = 5;
+        var LOW_POWER_QUALITY = 50;
+        
+        var lowPowerActive = false;
+        var normalFps = 15;
+        var normalQuality = 70;
+        var normalWidth = 1280;
+        var sharedStreamAlertShown = false;
+        
+        // Restore low-power state from localStorage
+        try {
+          var stored = localStorage.getItem(LOW_POWER_KEY);
+          if (stored === "true") {
+            lowPowerActive = true;
+          }
+        } catch (e) {}
+        
+        function setLowPower(enabled) {
+          lowPowerActive = enabled;
+          try {
+            localStorage.setItem(LOW_POWER_KEY, enabled ? "true" : "false");
+          } catch (e) {}
+          
+          dkLowPowerBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
+          lowPowerBadge.classList.toggle("visible", enabled);
+          
+          // Disable sliders while low-power is active
+          qQuality.disabled = enabled;
+          qFps.disabled = enabled;
+          qWidth.disabled = enabled;
+          
+          if (enabled) {
+            // Store current normal values before switching
+            normalFps = +qFps.value;
+            normalQuality = +qQuality.value;
+            normalWidth = +qWidth.value;
+            
+            // Send low-power values to server
+            sendJSON({
+              t: "q",
+              fps: LOW_POWER_FPS,
+              quality: LOW_POWER_QUALITY
+            });
+            
+            // Show shared-stream alert once per session
+            if (!sharedStreamAlertShown && ws && ws.readyState === WebSocket.OPEN) {
+              sharedStreamAlertShown = true;
+              setTimeout(function() {
+                if (confirm("Low-power mode changes the stream for all devices. If another device is using the server, turn this off.\n\nThis message will only show once per session.")) {
+                  // User acknowledged, do nothing
+                }
+              }, 100);
+            }
+          } else {
+            // Restore normal values
+            sendJSON({
+              t: "q",
+              fps: normalFps,
+              quality: normalQuality,
+              width: normalWidth
+            });
+          }
+        }
+        
+        dkLowPowerBtn.addEventListener("click", function () {
+          setLowPower(!lowPowerActive);
+        });
+        
+        // Apply low-power on initial connect if it was stored
+        // This needs to happen after first auth/info, so we'll check in handleControlMessage
 
         fullscreenBtn.addEventListener("click", function () {
           if (!document.fullscreenElement) {
