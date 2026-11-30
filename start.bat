@@ -17,7 +17,7 @@ REM    start.bat --pin 1234 --quality 60 --fps 20 --width 1024
 REM
 REM  All flags are passed straight through to server\server.py (%*). Valid
 REM  flags: --host --port --pin --quality --fps --width --monitor --chrome
-REM  --terminal --claude
+REM  --terminal --claude --clipboard-read
 REM ============================================================================
 
 cd /d "%~dp0"
