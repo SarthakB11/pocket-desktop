@@ -328,7 +328,7 @@ What it could not tell me:
 - Terminal work is dominated by AI coding CLIs: about 450 of 1.6k history lines (roughly 28%) start
   or resume an agent session; `cd` is the next largest at about 530 lines, then package-manager
   commands (about 170, mostly npm) and `tmux` (9 lines).
-- Commits (about 335 in 60 days, spread over about 9 active repos out of 47, one of them producing about a third) land in every part of the
+- Commits (about 335 in 60 days, spread over a handful of the 47 repos, with one dominating) land in every part of the
   day: about 12% before 06:00, 30% in the morning, 26% in the afternoon, 32% in the evening. Thursday
   is busiest (about 25%); Monday is quietest (about 3%). Weekends are used (about 31%).
 - Languages by changed files: Python far ahead (about 2.4k files), then Markdown, JSON, YAML and
