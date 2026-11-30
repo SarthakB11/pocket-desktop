@@ -5,6 +5,34 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Rotate: one-tap rotation of the remote view, with input mapping kept correct at any zoom.
+- Floating, draggable, translucent control dock.
+- Navigation while zoomed: minimap, Fit, 1:1 and recenter-on-cursor buttons, edge auto-pan.
+- Pan / Click mode toggle for one-finger drags.
+- Sticky Ctrl, Alt and Shift, Esc, and F1-F12 keys.
+- Masked in-page PIN prompt.
+- Keep-screen-awake toggle (Screen Wake Lock; unavailable over plain HTTP, and not needed in the Android wrapper).
+- Phone notifications through ntfy: `POST /notify` on the server, `--ntfy` / `--notify-click` flags, see `docs/NOTIFICATIONS.md`.
+- Origin and Host check on `/ws`, with `--allow-host` / `ALLOW_HOSTS` for MagicDNS names.
+- `docs/ROADMAP.md`: product audit, touch UX research and planned work.
+
+### Changed
+
+- Connection liveness is now ping/pong based and starts only after authentication. It pauses while the page is hidden and re-checks on resume.
+- Rotation follows the device's shape instead of the momentary viewport.
+- README rewritten for the current product; it states the plain-HTTP limits (no service worker, no Web Push) and that the Tailscale URL is printed by `start.ps1`, not by the server.
+- `docs/ARCHITECTURE.md` updated for the code above.
+- The web client grew from about 69 KB to about 105 KB, still one file with no dependencies.
+
+### Fixed
+
+- Rotation flip when the on-screen keyboard opened, stale rotate-button state, and wrong layout height in the rotated view.
+- Hidden keyboard input now has an accessible name.
+
 ## [1.0.0] - 2026-07-27
 
 Initial public release.
