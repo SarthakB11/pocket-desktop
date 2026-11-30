@@ -482,6 +482,120 @@
       #settings {
         position: fixed;
         inset: 0;
+        background: rgba(0, 0, 0, 0.75);
+        z-index: 999;
+        display: none;
+      }
+      
+      /* ---------- B7 transfer panel (overlay sheet) ---------- */
+      #transferPanel {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.75);
+        z-index: 999;
+        display: none;
+      }
+      #transferPanel .panel {
+        width: 100%;
+        max-width: 480px;
+        max-height: 90vh;
+        background: #12151c;
+        border-radius: 16px 16px 0 0;
+        margin: auto auto 0 auto;
+        padding: 20px;
+        overflow-y: auto;
+        box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.5);
+      }
+      #transferPanel h2 {
+        margin: 0 0 16px 0;
+        font-size: 18px;
+        color: #e8edf5;
+      }
+      #transferPanel h3 {
+        margin: 20px 0 10px 0;
+        font-size: 15px;
+        color: #8993a6;
+        font-weight: 600;
+      }
+      #transferPanel textarea {
+        width: 100%;
+        min-height: 100px;
+        background: #1b2029;
+        border: 1px solid #2a3140;
+        border-radius: 8px;
+        color: #e8edf5;
+        padding: 10px;
+        font-family: inherit;
+        font-size: 15px;
+        resize: vertical;
+      }
+      #transferPanel textarea:focus {
+        outline: none;
+        border-color: #4da3ff;
+      }
+      #transferPanel textarea:read-only {
+        background: #0f1116;
+        color: #a0aabb;
+      }
+      #transferPanel .note {
+        font-size: 13px;
+        color: #8993a6;
+        margin: 8px 0;
+        line-height: 1.4;
+      }
+      #transferPanel .warning {
+        font-size: 13px;
+        color: #ffa940;
+        background: rgba(255, 169, 64, 0.15);
+        padding: 10px;
+        border-radius: 6px;
+        margin: 10px 0;
+        line-height: 1.4;
+      }
+      #transferPanel .counter {
+        font-size: 12px;
+        color: #666;
+        text-align: right;
+        margin-top: 4px;
+      }
+      #transferPanel button {
+        background: #1b2029;
+        color: #e8edf5;
+        border: 1px solid #2a3140;
+        border-radius: 8px;
+        padding: 12px 20px;
+        font-size: 15px;
+        font-weight: 600;
+        width: 100%;
+        margin-top: 10px;
+        cursor: pointer;
+      }
+      #transferPanel button:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+      }
+      #transferPanel button:not(:disabled):active {
+        background: #2a3346;
+        border-color: #4da3ff;
+      }
+      #transferPanel button.secondary {
+        background: transparent;
+        font-weight: normal;
+        margin-top: 6px;
+      }
+      #transferPanel .status {
+        font-size: 13px;
+        color: #8993a6;
+        margin-top: 8px;
+        min-height: 20px;
+      }
+      #transferPanel .section {
+        margin-bottom: 24px;
+      }
+      
+      #settings {
+        position: fixed;
+        inset: 0;
         z-index: 50;
         background: rgba(0, 0, 0, 0.55);
         display: flex;
@@ -844,9 +958,40 @@
           <button class="dockbtn" data-mod="ctrl" aria-label="Ctrl, sticky" aria-pressed="false">Ctrl</button>
           <button class="dockbtn" data-mod="alt" aria-label="Alt, sticky" aria-pressed="false">Alt</button>
           <button class="dockbtn" data-mod="shift" aria-label="Shift, sticky" aria-pressed="false">Shift</button>
+          <button class="dockbtn hidden" id="dkTransfer" aria-label="Text and clipboard">&#128203;</button>
           <button class="dockbtn" id="dkSet" aria-label="Settings">&#9881;</button>
         </div>
       </div>
+
+    <div id="transferPanel" class="hidden">
+      <div class="panel">
+        <h2>Text and Clipboard</h2>
+        
+        <div id="sendSection" class="section">
+          <h3>Send text to laptop</h3>
+          <div class="note">Single line only. Does not press Enter.</div>
+          <textarea id="sendTextArea" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" aria-label="Text to send"></textarea>
+          <div class="counter" id="sendCounter">0 / 16384 bytes</div>
+          <button id="sendTextBtn" type="button">Send to focused app</button>
+          <button id="clearSendBtn" type="button" class="secondary">Clear</button>
+          <div class="status" id="sendStatus" role="status" aria-live="polite"></div>
+        </div>
+        
+        <div id="readSection" class="section hidden">
+          <div class="warning">The laptop clipboard may contain passwords. Fetches one snapshot and does not sync.</div>
+          <h3>Laptop clipboard</h3>
+          <button id="fetchClipboardBtn" type="button">Fetch laptop clipboard</button>
+          <div class="status" id="fetchStatus" role="status" aria-live="polite"></div>
+          <textarea id="clipboardTextArea" readonly aria-label="Clipboard content"></textarea>
+          <div class="counter" id="clipboardCounter"></div>
+          <button id="copyPhoneBtn" type="button" class="hidden">Copy on phone</button>
+          <button id="clearClipboardBtn" type="button" class="secondary hidden">Clear</button>
+          <div class="status" id="copyStatus" role="status" aria-live="polite"></div>
+        </div>
+        
+        <button id="closeTransfer">Close</button>
+      </div>
+    </div>
 
     <div id="settings" class="hidden">
       <div class="panel">
@@ -1325,6 +1470,15 @@
               break;
             case "preset_result":
               handlePresetResult(msg);
+              break;
+            case "capabilities":
+              handleCapabilities(msg.items || []);
+              break;
+            case "send_text_result":
+              handleSendTextResult(msg);
+              break;
+            case "clipboard_result":
+              handleClipboardResult(msg);
               break;
             case "auth_fail":
               authed = false;
@@ -2559,6 +2713,238 @@
             }, 3000);
           }
         }
+        
+        /* =========================================================================
+         * B7 Text and Clipboard Transfer
+         * ========================================================================= */
+        var b7Caps = { sendText: false, clipboardRead: false };
+        var dkTransfer = document.getElementById("dkTransfer");
+        var transferPanel = document.getElementById("transferPanel");
+        var sendSection = document.getElementById("sendSection");
+        var readSection = document.getElementById("readSection");
+        var sendTextArea = document.getElementById("sendTextArea");
+        var sendCounter = document.getElementById("sendCounter");
+        var sendTextBtn = document.getElementById("sendTextBtn");
+        var clearSendBtn = document.getElementById("clearSendBtn");
+        var sendStatus = document.getElementById("sendStatus");
+        var fetchClipboardBtn = document.getElementById("fetchClipboardBtn");
+        var fetchStatus = document.getElementById("fetchStatus");
+        var clipboardTextArea = document.getElementById("clipboardTextArea");
+        var clipboardCounter = document.getElementById("clipboardCounter");
+        var copyPhoneBtn = document.getElementById("copyPhoneBtn");
+        var clearClipboardBtn = document.getElementById("clearClipboardBtn");
+        var copyStatus = document.getElementById("copyStatus");
+        var closeTransfer = document.getElementById("closeTransfer");
+        var clipboardTimeout = null;
+
+        function handleCapabilities(items) {
+          b7Caps.sendText = items.indexOf("send_text") >= 0;
+          b7Caps.clipboardRead = items.indexOf("clipboard_read") >= 0;
+          
+          // Show transfer button if any capability available
+          if (b7Caps.sendText || b7Caps.clipboardRead) {
+            dkTransfer.classList.remove("hidden");
+          }
+        }
+
+        function updateSendCounter() {
+          var text = sendTextArea.value;
+          var bytes = new Blob([text]).size;
+          sendCounter.textContent = bytes + " / 16384 bytes";
+          sendTextBtn.disabled = !authed || !text || bytes > 16384;
+        }
+
+        function updateClipboardCounter() {
+          var text = clipboardTextArea.value;
+          if (text) {
+            var bytes = new Blob([text]).size;
+            clipboardCounter.textContent = text.length + " chars, " + bytes + " bytes";
+          } else {
+            clipboardCounter.textContent = "";
+          }
+        }
+
+        function clearClipboardUI() {
+          clipboardTextArea.value = "";
+          updateClipboardCounter();
+          copyPhoneBtn.classList.add("hidden");
+          clearClipboardBtn.classList.add("hidden");
+          fetchStatus.textContent = "";
+          copyStatus.textContent = "";
+          if (clipboardTimeout) {
+            clearTimeout(clipboardTimeout);
+            clipboardTimeout = null;
+          }
+        }
+
+        function handleSendTextResult(msg) {
+          sendTextBtn.disabled = false;
+          if (msg.ok) {
+            sendStatus.textContent = "Text sent";
+            sendTextArea.value = "";
+            updateSendCounter();
+          } else {
+            var errorMsg = "";
+            switch (msg.code) {
+              case "rate_limited": errorMsg = "Rate limited (wait 1s)"; break;
+              case "busy": errorMsg = "Server busy"; break;
+              case "invalid_text": errorMsg = "Invalid text (check for line breaks)"; break;
+              case "too_large": errorMsg = "Text too large (max 16KB)"; break;
+              case "unsupported": errorMsg = "Not supported on this server"; break;
+              case "failed": errorMsg = "Send failed"; break;
+              default: errorMsg = "Error: " + msg.code;
+            }
+            sendStatus.textContent = errorMsg;
+          }
+          setTimeout(function() {
+            if (sendStatus.textContent !== "") sendStatus.textContent = "";
+          }, 5000);
+        }
+
+        function handleClipboardResult(msg) {
+          fetchClipboardBtn.disabled = false;
+          if (msg.ok) {
+            clipboardTextArea.value = msg.text || "";
+            updateClipboardCounter();
+            fetchStatus.textContent = "Clipboard fetched";
+            copyPhoneBtn.classList.remove("hidden");
+            clearClipboardBtn.classList.remove("hidden");
+            
+            // Auto-clear after 60 seconds
+            if (clipboardTimeout) clearTimeout(clipboardTimeout);
+            clipboardTimeout = setTimeout(clearClipboardUI, 60000);
+          } else {
+            var errorMsg = "";
+            switch (msg.code) {
+              case "disabled": errorMsg = "Clipboard read disabled on server"; break;
+              case "rate_limited": errorMsg = "Rate limited (wait 1s)"; break;
+              case "busy": errorMsg = "Server busy"; break;
+              case "no_text": errorMsg = "No text on laptop clipboard"; break;
+              case "too_large": errorMsg = "Clipboard too large (max 16KB)"; break;
+              case "unsupported": errorMsg = "Not supported on this server"; break;
+              case "failed": errorMsg = "Fetch failed"; break;
+              default: errorMsg = "Error: " + msg.code;
+            }
+            fetchStatus.textContent = errorMsg;
+          }
+          setTimeout(function() {
+            if (fetchStatus.textContent !== "") fetchStatus.textContent = "";
+          }, 5000);
+        }
+
+        // Send text button
+        sendTextBtn.addEventListener("click", function() {
+          var text = sendTextArea.value;
+          if (!text || !authed) return;
+          sendTextBtn.disabled = true;
+          sendStatus.textContent = "Sending...";
+          sendJSON({ t: "send_text", text: text });
+        });
+
+        // Clear send textarea
+        clearSendBtn.addEventListener("click", function() {
+          sendTextArea.value = "";
+          updateSendCounter();
+          sendStatus.textContent = "";
+        });
+
+        // Fetch clipboard button
+        fetchClipboardBtn.addEventListener("click", function() {
+          if (!authed) return;
+          fetchClipboardBtn.disabled = true;
+          fetchStatus.textContent = "Fetching...";
+          clearClipboardUI();
+          sendJSON({ t: "clipboard_get" });
+        });
+
+        // Copy to phone clipboard
+        copyPhoneBtn.addEventListener("click", function() {
+          var text = clipboardTextArea.value;
+          if (!text) return;
+          
+          // Try modern API first (secure contexts only)
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function() {
+              copyStatus.textContent = "Copied to phone clipboard";
+              setTimeout(function() { copyStatus.textContent = ""; }, 3000);
+            }).catch(function() {
+              fallbackCopy();
+            });
+          } else {
+            fallbackCopy();
+          }
+          
+          function fallbackCopy() {
+            // Try deprecated execCommand on plain HTTP
+            clipboardTextArea.select();
+            var success = false;
+            try {
+              success = document.execCommand("copy");
+            } catch (e) {}
+            
+            if (success) {
+              copyStatus.textContent = "Copied to phone clipboard";
+            } else {
+              copyStatus.textContent = "Selected. Use your phone's Copy action.";
+            }
+            setTimeout(function() { copyStatus.textContent = ""; }, 5000);
+          }
+        });
+
+        // Clear fetched clipboard
+        clearClipboardBtn.addEventListener("click", clearClipboardUI);
+
+        // Open transfer panel
+        dkTransfer.addEventListener("click", function() {
+          transferPanel.classList.remove("hidden");
+          
+          // Show appropriate sections based on capabilities
+          if (b7Caps.sendText) {
+            sendSection.classList.remove("hidden");
+          } else {
+            sendSection.classList.add("hidden");
+          }
+          
+          if (b7Caps.clipboardRead) {
+            readSection.classList.remove("hidden");
+          } else {
+            readSection.classList.add("hidden");
+          }
+          
+          updateSendCounter();
+        });
+
+        // Close transfer panel
+        closeTransfer.addEventListener("click", function() {
+          transferPanel.classList.add("hidden");
+          // Clear send text but keep clipboard for reference until timeout/explicit clear
+          sendTextArea.value = "";
+          updateSendCounter();
+          sendStatus.textContent = "";
+        });
+
+        // Update counter as user types
+        sendTextArea.addEventListener("input", updateSendCounter);
+
+        // Clear clipboard on disconnect/page hide
+        window.addEventListener("visibilitychange", function() {
+          if (document.hidden) {
+            clearClipboardUI();
+          }
+        });
+
+        // Clear clipboard on explicit reconnect
+        var originalForceReconnect = forceReconnect;
+        forceReconnect = function() {
+          clearClipboardUI();
+          dkTransfer.classList.add("hidden");
+          b7Caps = { sendText: false, clipboardRead: false };
+          originalForceReconnect();
+        };
+
+        /* =========================================================================
+         * Key/combo handlers and preset palette
+         * ========================================================================= */
         Array.prototype.forEach.call(
           document.querySelectorAll("[data-key]"),
           function (btn) {
