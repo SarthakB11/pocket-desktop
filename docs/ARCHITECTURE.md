@@ -6,13 +6,15 @@ works_ — the real code paths, the concurrency model, and the trade-offs
 behind each design decision. Read it alongside the three source files it
 walks through:
 
-- `server/server.py` (917 lines, single file, Python 3.9+)
-- `web/index.html` (1973 lines, single file, the whole phone client)
-- `android/app/src/main/java/com/mla/remote/MainActivity.kt` (211 lines, the WebView wrapper)
+- `server/server.py` (single file, Python 3.9+)
+- `web/index.html` (single file, the whole phone client)
+- `android/app/src/main/java/com/mla/remote/MainActivity.kt` (the WebView wrapper)
 - `PROTOCOL.md` (the wire-format source of truth both of the above must match)
 
 Every function name below is a real identifier in the source — grep for it
-if you want to jump straight there.
+if you want to jump straight there. Line numbers (`~L...`) were taken at an
+earlier revision and have drifted; the code has since gained the Origin check,
+the `/notify` endpoint and a larger client (section 11), so search by name.
 
 ---
 
@@ -667,6 +669,17 @@ project, not a hardened remote-access product:
   README states, _"a second layer on top of [network-level access
   control], not a substitute for it."_
 
+### 6.6 Origin and Host check on `/ws`
+
+`origin_rejection()` runs in `ws_handler()` before the WebSocket upgrade and
+before any PIN handling, so a refused request never counts against the auth
+throttle. A request with no `Origin` header (a script or tool) passes. With an
+`Origin`, its host and port must equal the `Host` header, and the host must be
+an IP literal, `localhost`, the machine's name, or a name given with
+`--allow-host` / `ALLOW_HOSTS`. The Host rule is what defeats DNS rebinding,
+where an attacker's page and its `Host` carry the same name and would
+otherwise match. The reply is HTTP 403.
+
 ---
 
 ## 7. The mobile client
@@ -683,6 +696,14 @@ function referenced in this document (`connect`, `mapPoint`, `handleFrame`,
 the gesture state machine, etc.) lives in that one script block.
 
 ### 7.2 PWA shell: network-first with cache fallback
+
+> **Reality check:** service workers need a secure context, and the phone
+> reaches the server over plain `http://192.168.x.x` or `http://100.x.x.x`.
+> On those origins `navigator.serviceWorker` does not exist, so `web/sw.js`
+> never runs; it only runs at `http://127.0.0.1:8765` on the laptop. The
+> design below is correct for an HTTPS or localhost origin and is kept for
+> that case. This is also why phone notifications use ntfy (section 11.3)
+> rather than Web Push.
 
 `web/sw.js` registers a cache named `laptop-remote-v2` (`sw.js` L3) and
 precaches the app shell (`/`, `/index.html`, `/manifest.webmanifest`,
@@ -1043,6 +1064,45 @@ Concrete places to touch for common extensions:
    range) — a new live-tunable server parameter would extend this
    function's `msg.get(...)` checks, plus a matching slider/control and
    `sendQLive()` call (`index.html` ~L1894–1912) on the client.
+
+---
+
+## 11. Added since 1.0
+
+### 11.1 Client
+
+All in `web/index.html`, still one file with no dependencies:
+
+- **Rotation.** `#app` is sized to the viewport swapped and CSS-rotated 90 or
+  270 degrees. All view math (letterbox fit, pinch, pan, minimap, dock, edge
+  auto-pan) runs in the layer's own unrotated coordinates, so input mapping is
+  unchanged. The choice is persisted in `localStorage`.
+- **Dock, navigation, modes.** A draggable translucent dock holds the controls.
+  A minimap appears while zoomed. Fit, 1:1 and recenter set the view; a
+  Pan/Click toggle decides whether a one-finger drag moves the view or the mouse.
+- **Liveness watchdog.** A static desktop sends no frames, so frame silence is
+  not a death signal. The client sends `ping` every 5 s and expects `pong`; the
+  watchdog starts only once the client is past auth, pauses while the page is
+  hidden, and sends a fresh `ping` on resume. A dead socket is dropped and
+  reconnected.
+- **Input polish.** Sticky Ctrl/Alt/Shift, Esc, F1-F12, and a masked in-page
+  PIN prompt. The PIN is stored in `localStorage` under `mla_pin`.
+- **Keep awake.** Screen Wake Lock, re-acquired on visibility change, disabled
+  with an explanation when the browser has no `navigator.wakeLock` (plain HTTP)
+  and hidden inside the Android wrapper, which sets `FLAG_KEEP_SCREEN_ON`.
+
+### 11.2 Origin check
+
+See section 6.6.
+
+### 11.3 Notifications
+
+`POST /notify` forwards one line of text to an ntfy topic with a single
+outbound HTTP POST. The phone shows it through the ntfy app, so delivery does
+not depend on the page, a service worker or a secure context. The endpoint is
+for local scripts only: loopback peer, no `Origin`, no proxy headers, loopback
+`Host`, and an `X-Notify: 1` header. It is rate limited and size capped. Setup
+and limits are in [NOTIFICATIONS.md](NOTIFICATIONS.md).
 
 ---
 
