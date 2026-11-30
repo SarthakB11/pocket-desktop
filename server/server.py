@@ -144,6 +144,7 @@ class Config:
     notify_click: Optional[str] = None  # tap-to-open link, from config only
     allow_hosts: tuple = ()             # extra Host names accepted for /ws browser connections
     presets_path: Optional[str] = None  # B4: path to presets JSON file, None means no custom presets
+    clipboard_read: bool = False        # B7: enable clipboard readback, requires PIN
 
 
 @dataclass(eq=False)
@@ -153,6 +154,7 @@ class ClientRecord:
     authed: bool
     peer: str = "?"
     preauth_count: int = 0  # pre-auth message counter, see FIX S5
+    last_b7_operation: float = 0.0  # B7: timestamp of last send_text or clipboard_get for rate limit
 
 
 class State:
@@ -188,6 +190,7 @@ class State:
         self.notify_stamp = time.monotonic()
         self.notify_tasks = set()
         self.custom_presets = None    # B4: compiled custom presets list, None when --presets not used
+        self.clipboard_transfer_lock = asyncio.Lock()  # B7: global lock for send_text and clipboard_get
 
 
 NOTIFY_BURST = 5          # token bucket: burst size, refilled at 1 token/s
@@ -290,6 +293,161 @@ class InputController:
         if not self.available or not s:
             return
         self.keyboard.type(s)
+
+
+# ==========================================================================
+# B7 Win32 helpers - Unicode injection and clipboard readback
+# ==========================================================================
+
+# Platform detection - only Windows supports SendInput and Clipboard APIs
+IS_WINDOWS = sys.platform == "win32"
+
+# B7 is functional only on Windows
+B7_AVAILABLE = IS_WINDOWS and PYNPUT_AVAILABLE
+
+def _send_unicode_text_win32(text: str) -> bool:
+    """Send Unicode text via SendInput with KEYEVENTF_UNICODE.
+    
+    Returns True if all input records were accepted by Windows, False otherwise.
+    This is a module-level function (not a method) so tests can patch it easily.
+    
+    Windows-only. On non-Windows, returns False immediately."""
+    if not IS_WINDOWS:
+        return False
+        
+    try:
+        # Encode to UTF-16LE and emit press/release for each code unit
+        utf16_units = text.encode("utf-16-le")
+        
+        # Each UTF-16 code unit needs 2 INPUT records (press + release)
+        num_units = len(utf16_units) // 2
+        num_records = num_units * 2
+        
+        if num_records == 0:
+            return True
+            
+        # Define INPUT structure for keyboard events
+        # This is a simplified version - full INPUT is a union
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", ctypes.c_ushort),
+                ("wScan", ctypes.c_ushort),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+            ]
+            
+        class INPUT(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_ulong),  # 1 = KEYBOARD
+                ("ki", KEYBDINPUT),
+                ("_padding", ctypes.c_ubyte * 8),  # Pad to match union size
+            ]
+        
+        KEYEVENTF_UNICODE = 0x0004
+        KEYEVENTF_KEYUP = 0x0002
+        INPUT_KEYBOARD = 1
+        
+        # Build INPUT records
+        inputs = (INPUT * num_records)()
+        for i in range(num_units):
+            # Get the UTF-16 code unit (little-endian)
+            code_unit = utf16_units[i*2] | (utf16_units[i*2 + 1] << 8)
+            
+            # Press
+            inputs[i*2].type = INPUT_KEYBOARD
+            inputs[i*2].ki.wVk = 0
+            inputs[i*2].ki.wScan = code_unit
+            inputs[i*2].ki.dwFlags = KEYEVENTF_UNICODE
+            inputs[i*2].ki.time = 0
+            inputs[i*2].ki.dwExtraInfo = None
+            
+            # Release
+            inputs[i*2 + 1].type = INPUT_KEYBOARD
+            inputs[i*2 + 1].ki.wVk = 0
+            inputs[i*2 + 1].ki.wScan = code_unit
+            inputs[i*2 + 1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+            inputs[i*2 + 1].ki.time = 0
+            inputs[i*2 + 1].ki.dwExtraInfo = None
+        
+        # Call SendInput
+        user32 = ctypes.windll.user32
+        sent = user32.SendInput(num_records, ctypes.byref(inputs), ctypes.sizeof(INPUT))
+        
+        return sent == num_records
+    except Exception:
+        # Any exception means failure
+        return False
+
+
+def _get_clipboard_text_win32() -> tuple[bool, Optional[str], str]:
+    """Read CF_UNICODETEXT from Windows clipboard.
+    
+    Returns (success, text, error_code):
+    - (True, text, ""): success
+    - (False, None, "busy"): clipboard locked
+    - (False, None, "no_text"): no Unicode text available
+    - (False, None, "too_large"): text exceeds 16 KiB UTF-8
+    - (False, None, "failed"): other failure
+    
+    Windows-only. On non-Windows, returns (False, None, "unsupported")."""
+    if not IS_WINDOWS:
+        return (False, None, "unsupported")
+        
+    try:
+        CF_UNICODETEXT = 13
+        
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        
+        # Check if CF_UNICODETEXT is available
+        if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return (False, None, "no_text")
+        
+        # Try to open clipboard with bounded retries
+        opened = False
+        for attempt in range(5):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.05)  # 50ms between attempts, 250ms total max
+        
+        if not opened:
+            return (False, None, "busy")
+        
+        try:
+            # Get clipboard data handle
+            h_data = user32.GetClipboardData(CF_UNICODETEXT)
+            if not h_data:
+                return (False, None, "no_text")
+            
+            # Lock global memory
+            p_data = kernel32.GlobalLock(h_data)
+            if not p_data:
+                return (False, None, "failed")
+            
+            try:
+                # Read as null-terminated wide string
+                text = ctypes.wstring_at(p_data)
+                
+                # Validate size after encoding to UTF-8
+                utf8_bytes = text.encode("utf-8", errors="strict")
+                if len(utf8_bytes) > 16 * 1024:
+                    return (False, None, "too_large")
+                
+                return (True, text, "")
+            finally:
+                kernel32.GlobalUnlock(h_data)
+        finally:
+            user32.CloseClipboard()
+            
+    except Exception:
+        # Catch any unexpected exception
+        try:
+            user32.CloseClipboard()
+        except:
+            pass
+        return (False, None, "failed")
 
 
 # ==========================================================================
@@ -806,6 +964,156 @@ async def broadcast_bytes(app: web.Application, data: bytes):
 
 
 # ==========================================================================
+# B7 message handlers - safe text transfer and clipboard readback
+# ==========================================================================
+
+async def send_b7_capabilities(app: web.Application, client: ClientRecord):
+    """Send B7 capability advertisement after authentication."""
+    cfg: Config = app["cfg"]
+    
+    capabilities = []
+    
+    # send_text is available only on Windows with pynput
+    if B7_AVAILABLE:
+        capabilities.append("send_text")
+    
+    # clipboard_read requires explicit flag and Windows platform
+    if cfg.clipboard_read and B7_AVAILABLE:
+        capabilities.append("clipboard_read")
+    
+    # Only send if there are capabilities to advertise
+    if capabilities:
+        await safe_send_json(client, {"t": "capabilities", "items": capabilities})
+
+
+def _validate_send_text(msg: dict) -> tuple[bool, Optional[str], str]:
+    """Validate send_text message.
+    
+    Returns (valid, text, error_code):
+    - (True, text, ""): valid
+    - (False, None, "invalid_text"): validation error
+    - (False, None, "too_large"): exceeds 16 KiB UTF-8
+    - (False, None, "unsupported"): platform not supported
+    """
+    # Check exact keys
+    if set(msg.keys()) != {"t", "text"}:
+        return (False, None, "invalid_text")
+    
+    # Must be a string
+    text = msg.get("text")
+    if not isinstance(text, str):
+        return (False, None, "invalid_text")
+    
+    # Must not be empty
+    if not text:
+        return (False, None, "invalid_text")
+    
+    # Encode to UTF-8 and check size
+    try:
+        utf8_bytes = text.encode("utf-8", errors="strict")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return (False, None, "invalid_text")
+    
+    if len(utf8_bytes) > 16 * 1024:
+        return (False, None, "too_large")
+    
+    # Check for control characters (C0 and C1)
+    for ch in text:
+        code = ord(ch)
+        # C0 controls: 0x00-0x1F (except we might allow some)
+        # C1 controls: 0x80-0x9F
+        # Reject: NUL(0x00), TAB(0x09), LF(0x0A), CR(0x0D), DEL(0x7F)
+        if code == 0x00 or code == 0x09 or code == 0x0A or code == 0x0D or code == 0x7F:
+            return (False, None, "invalid_text")
+        # Reject all other C0 and C1 controls
+        if (0x00 <= code <= 0x1F) or (0x80 <= code <= 0x9F):
+            return (False, None, "invalid_text")
+    
+    return (True, text, "")
+
+
+async def handle_send_text(app: web.Application, client: ClientRecord, msg: dict):
+    """Handle send_text message: Unicode injection without Enter."""
+    state: State = app["state"]
+    
+    # Rate limit check
+    now = time.monotonic()
+    if now - client.last_b7_operation < 1.0:
+        await safe_send_json(client, {"t": "send_text_result", "ok": False, "code": "rate_limited"})
+        return
+    
+    # Platform check
+    if not B7_AVAILABLE:
+        await safe_send_json(client, {"t": "send_text_result", "ok": False, "code": "unsupported"})
+        return
+    
+    # Validation
+    valid, text, error_code = _validate_send_text(msg)
+    if not valid:
+        await safe_send_json(client, {"t": "send_text_result", "ok": False, "code": error_code})
+        return
+    
+    # Try to acquire global lock (non-blocking)
+    if state.clipboard_transfer_lock.locked():
+        await safe_send_json(client, {"t": "send_text_result", "ok": False, "code": "busy"})
+        return
+    
+    async with state.clipboard_transfer_lock:
+        client.last_b7_operation = now
+        
+        # Run SendInput in a thread to avoid blocking the event loop
+        success = await asyncio.to_thread(_send_unicode_text_win32, text)
+        
+        if success:
+            await safe_send_json(client, {"t": "send_text_result", "ok": True})
+        else:
+            await safe_send_json(client, {"t": "send_text_result", "ok": False, "code": "failed"})
+
+
+async def handle_clipboard_get(app: web.Application, client: ClientRecord, msg: dict):
+    """Handle clipboard_get message: snapshot of CF_UNICODETEXT."""
+    cfg: Config = app["cfg"]
+    state: State = app["state"]
+    
+    # Check if feature is enabled
+    if not cfg.clipboard_read:
+        await safe_send_json(client, {"t": "clipboard_result", "ok": False, "code": "disabled"})
+        return
+    
+    # Platform check
+    if not B7_AVAILABLE:
+        await safe_send_json(client, {"t": "clipboard_result", "ok": False, "code": "unsupported"})
+        return
+    
+    # Validate exact keys
+    if set(msg.keys()) != {"t"}:
+        await safe_send_json(client, {"t": "clipboard_result", "ok": False, "code": "failed"})
+        return
+    
+    # Rate limit check
+    now = time.monotonic()
+    if now - client.last_b7_operation < 1.0:
+        await safe_send_json(client, {"t": "clipboard_result", "ok": False, "code": "rate_limited"})
+        return
+    
+    # Try to acquire global lock (non-blocking)
+    if state.clipboard_transfer_lock.locked():
+        await safe_send_json(client, {"t": "clipboard_result", "ok": False, "code": "busy"})
+        return
+    
+    async with state.clipboard_transfer_lock:
+        client.last_b7_operation = now
+        
+        # Run clipboard read in a thread
+        success, text, error_code = await asyncio.to_thread(_get_clipboard_text_win32)
+        
+        if success:
+            await safe_send_json(client, {"t": "clipboard_result", "ok": True, "text": text})
+        else:
+            await safe_send_json(client, {"t": "clipboard_result", "ok": False, "code": error_code})
+
+
+# ==========================================================================
 # Stream parameter updates ({"t":"q", ...})
 # ==========================================================================
 def update_stream_params(app: web.Application, msg: dict):
@@ -842,6 +1150,8 @@ async def handle_auth(app: web.Application, client: ClientRecord, msg: dict):
         # No PIN configured: any auth message is a no-op ok.
         client.authed = True
         await safe_send_json(client, {"t": "auth_ok"})
+        # B7: Send capabilities after auth (even in no-PIN mode)
+        await send_b7_capabilities(app, client)
         return
 
     fails: dict = state.auth_fails
@@ -862,6 +1172,8 @@ async def handle_auth(app: web.Application, client: ClientRecord, msg: dict):
         fails.pop(ip, None)
         client.authed = True
         await safe_send_json(client, {"t": "auth_ok"})
+        # B7: Send capabilities after successful auth
+        await send_b7_capabilities(app, client)
         # B4: Send custom presets list after successful auth
         if state.custom_presets:
             items = [{"id": p["id"], "label": p["label"]} for p in state.custom_presets]
@@ -950,6 +1262,12 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
         update_stream_params(app, msg)
     elif t == "ping":
         await safe_send_json(client, {"t": "pong"})
+    elif t == "send_text":
+        # B7: Unicode text injection without Enter
+        await handle_send_text(app, client, msg)
+    elif t == "clipboard_get":
+        # B7: Clipboard readback
+        await handle_clipboard_get(app, client, msg)
     else:
         await safe_send_json(client, {"t": "error", "msg": f"unknown message type: {t!r}"})
 
@@ -1039,6 +1357,8 @@ async def ws_handler(request: web.Request):
         if cfg.pin:
             await safe_send_json(client, {"t": "auth_required"})
         if client.authed:
+            # B7: Send capabilities when no PIN configured
+            await send_b7_capabilities(app, client)
             # B4: Send custom presets list when no PIN configured
             if state.custom_presets:
                 items = [{"id": p["id"], "label": p["label"]} for p in state.custom_presets]
@@ -1309,6 +1629,8 @@ def parse_args():
                    help="extra Host name accepted for browser /ws connections, e.g. a MagicDNS name; repeatable (default: env ALLOW_HOSTS, comma separated)")
     p.add_argument("--presets", default=None, metavar="PATH",
                    help="B4: load custom presets from JSON file (absolute path); requires --pin")
+    p.add_argument("--clipboard-read", action="store_true",
+                   help="B7: enable laptop-to-phone clipboard readback; requires --pin")
     return p.parse_args()
 
 
@@ -1369,6 +1691,10 @@ def main():
     # B4: Enforce PIN requirement when presets are enabled
     if args.presets and not pin:
         sys.exit("ERROR: --presets requires --pin or ACCESS_PIN to be set")
+        
+    # B7: Enforce PIN requirement when clipboard readback is enabled
+    if args.clipboard_read and not pin:
+        sys.exit("ERROR: --clipboard-read requires --pin or ACCESS_PIN to be set")
 
     ntfy = args.ntfy or os.environ.get("NTFY_URL") or None
     click = args.notify_click or os.environ.get("NOTIFY_CLICK_URL") or None
@@ -1408,6 +1734,7 @@ def main():
         notify_click=click,
         allow_hosts=tuple(h.strip().lower() for h in allow if h.strip()),
         presets_path=args.presets,
+        clipboard_read=args.clipboard_read,
     )
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
