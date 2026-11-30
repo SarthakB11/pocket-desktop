@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import helpers as H
+from tests import helpers as H
 
 S = H.S  # server module
 
@@ -119,12 +119,12 @@ class TestPresetsValidation(unittest.TestCase):
         finally:
             Path(path).unlink(missing_ok=True)
 
-    def test_empty_presets_allowed(self):
-        """An empty list is valid if the file is explicitly provided."""
-        # Note: the design allows requiring >=1 entry; this test covers the simpler path
+    def test_empty_presets_disallowed(self):
+        """An empty list is rejected (at least 1 entry required)."""
         doc = {"version": 1, "presets": []}
-        result = self._load(doc)
-        self.assertEqual(result, [])
+        with self.assertRaises(SystemExit) as cm:
+            self._load(doc)
+        self.assertIn("at least 1", str(cm.exception))
 
     def test_id_grammar(self):
         """id must match ^[a-z][a-z0-9_-]{0,31}$."""
@@ -230,25 +230,25 @@ class TestLaunchPresets(unittest.TestCase):
     def test_argv_bounded(self):
         """argv: 1-16 non-empty strings, each ≤2048 chars, total ≤8192."""
         base = {"id": "test", "label": "X", "kind": "launch"}
-        # 1 is valid
+        # 1 is valid (use 'echo' which exists on PATH)
         self._load({"version": 1, "presets": [{**base, "argv": ["echo"]}]})
         # 16 is valid
-        self._load({"version": 1, "presets": [{**base, "argv": ["x"] * 16}]})
+        self._load({"version": 1, "presets": [{**base, "argv": ["echo"] + ["x"] * 15}]})
         # 0 fails
         with self.assertRaises(SystemExit):
             self._load({"version": 1, "presets": [{**base, "argv": []}]})
         # 17 fails
         with self.assertRaises(SystemExit):
-            self._load({"version": 1, "presets": [{**base, "argv": ["x"] * 17}]})
+            self._load({"version": 1, "presets": [{**base, "argv": ["echo"] + ["x"] * 16}]})
         # empty string fails
         with self.assertRaises(SystemExit):
             self._load({"version": 1, "presets": [{**base, "argv": [""]}]})
         # single arg over 2048 fails
         with self.assertRaises(SystemExit):
-            self._load({"version": 1, "presets": [{**base, "argv": ["x" * 2049]}]})
+            self._load({"version": 1, "presets": [{**base, "argv": ["echo", "x" * 2049]}]})
         # total over 8192 fails
         with self.assertRaises(SystemExit):
-            self._load({"version": 1, "presets": [{**base, "argv": ["x" * 1000] * 9}]})
+            self._load({"version": 1, "presets": [{**base, "argv": ["echo"] + ["x" * 1000] * 9}]})
 
     def test_argv_rejects_controls(self):
         """NUL and control characters are rejected."""
@@ -263,8 +263,8 @@ class TestLaunchPresets(unittest.TestCase):
         argv = ["echo", "a b", "\"quoted\"", "&|<>%^!;", "$(cmd)", "%PATH%"]
         doc = {"version": 1, "presets": [{**base, "argv": argv}]}
         result = self._load(doc)
-        # The loaded entry should preserve argv exactly
-        self.assertEqual(result[0]["argv"], argv)
+        # The loaded entry stores argv as a tuple
+        self.assertEqual(result[0]["argv"], tuple(argv))
 
 
 class TestTextPresets(unittest.TestCase):
