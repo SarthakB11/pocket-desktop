@@ -493,7 +493,8 @@ PRESET_DELAY = 0.12
 PRESET_LAUNCH_DELAY = 1.2  # extra settle time for a fresh terminal window
 
 
-async def run_preset(ctl: InputController, cfg: Config, preset_id: str):
+async def run_preset(ctl: InputController, cfg: Config, preset_id: str, state: State = None):
+    """Run a built-in preset macro. Custom presets are handled separately."""
     d = PRESET_DELAY
     if preset_id in ("start", "search"):
         ctl.tap_mod("win")
@@ -537,7 +538,33 @@ async def run_preset(ctl: InputController, cfg: Config, preset_id: str):
         raise ValueError(f"unknown preset id: {preset_id!r}")
 
 
-async def run_preset_safe(app: web.Application, preset_id: str):
+async def run_custom_preset(ctl: InputController, preset: dict):
+    """Execute one validated custom preset (launch or text)."""
+    import subprocess
+    
+    kind = preset["kind"]
+    if kind == "launch":
+        # Prepare clean environment: strip pocket-desktop secrets
+        env = os.environ.copy()
+        for secret_key in ("ACCESS_PIN", "NTFY_URL", "NOTIFY_CLICK_URL"):
+            env.pop(secret_key, None)
+        
+        # Launch with shell=False and the resolved argv
+        subprocess.Popen(
+            list(preset["argv"]),
+            shell=False,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    elif kind == "text":
+        # Type the fixed text exactly once, no Enter
+        ctl.text(preset["text"])
+
+
+async def run_preset_safe(app: web.Application, preset_id: str, origin_client: "ClientRecord" = None):
     """Fire-and-forget wrapper so a slow/broken preset never blocks the
     connection's receive loop or takes down the process.
 
@@ -546,16 +573,61 @@ async def run_preset_safe(app: web.Application, preset_id: str):
     would interleave their keystrokes and corrupt what gets typed/launched.
     Rather than queue the second one (which could fire a stale preset late),
     we just drop it - a double-tap becomes a no-op instead of corruption.
-    """
-    lock: asyncio.Lock = app["state"].preset_lock
+    
+    B4: now returns a result to the origin client via preset_result message."""
+    state: State = app["state"]
+    lock: asyncio.Lock = state.preset_lock
+    
     if lock.locked():
         log.debug("preset %r dropped: another preset is already running", preset_id)
+        if origin_client:
+            await safe_send_json(origin_client, {
+                "t": "preset_result",
+                "id": preset_id,
+                "ok": False,
+                "code": "busy",
+            })
         return
+    
     async with lock:
+        # Find the preset: check custom first, then built-ins
+        custom_presets = state.custom_presets or []
+        custom = next((p for p in custom_presets if p["id"] == preset_id), None)
+        
+        if custom is None and preset_id not in BUILTIN_PRESET_IDS:
+            # Unknown preset
+            if origin_client:
+                await safe_send_json(origin_client, {
+                    "t": "preset_result",
+                    "id": preset_id,
+                    "ok": False,
+                    "code": "not_found",
+                })
+            return
+        
         try:
-            await run_preset(app["ctl"], app["cfg"], preset_id)
+            if custom:
+                await run_custom_preset(app["ctl"], custom)
+            else:
+                await run_preset(app["ctl"], app["cfg"], preset_id, state)
+            
+            # Success
+            if origin_client:
+                await safe_send_json(origin_client, {
+                    "t": "preset_result",
+                    "id": preset_id,
+                    "ok": True,
+                })
         except Exception:
             log.exception("preset %r failed", preset_id)
+            # Fixed error response, no details
+            if origin_client:
+                await safe_send_json(origin_client, {
+                    "t": "preset_result",
+                    "id": preset_id,
+                    "ok": False,
+                    "code": "failed",
+                })
 
 
 # ==========================================================================
@@ -790,6 +862,10 @@ async def handle_auth(app: web.Application, client: ClientRecord, msg: dict):
         fails.pop(ip, None)
         client.authed = True
         await safe_send_json(client, {"t": "auth_ok"})
+        # B4: Send custom presets list after successful auth
+        if state.custom_presets:
+            items = [{"id": p["id"], "label": p["label"]} for p in state.custom_presets]
+            await safe_send_json(client, {"t": "presets", "items": items})
         if state.stream_info:
             await safe_send_json(client, state.stream_info)
         if state.last_frame:
@@ -861,9 +937,15 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
     elif t == "text":
         ctl.text(str(msg.get("text", "")))
     elif t == "preset":
-        # Run as a background task: presets contain sleeps and must not
-        # block this connection's receive loop.
-        asyncio.create_task(run_preset_safe(app, str(msg.get("id", ""))))
+        # B4: Run as a background task with strict validation and result reporting
+        preset_id = msg.get("id")
+        if not isinstance(preset_id, str):
+            await safe_send_json(client, {"t": "error", "msg": "preset id must be a string"})
+            return
+        if not (1 <= len(preset_id) <= 32):
+            await safe_send_json(client, {"t": "error", "msg": "preset id invalid length"})
+            return
+        asyncio.create_task(run_preset_safe(app, preset_id, origin_client=client))
     elif t == "q":
         update_stream_params(app, msg)
     elif t == "ping":
@@ -957,6 +1039,10 @@ async def ws_handler(request: web.Request):
         if cfg.pin:
             await safe_send_json(client, {"t": "auth_required"})
         if client.authed:
+            # B4: Send custom presets list when no PIN configured
+            if state.custom_presets:
+                items = [{"id": p["id"], "label": p["label"]} for p in state.custom_presets]
+                await safe_send_json(client, {"t": "presets", "items": items})
             if state.stream_info:
                 await safe_send_json(client, state.stream_info)
             if state.last_frame:
@@ -1168,7 +1254,7 @@ async def on_cleanup(app: web.Application):
             await task
 
 
-def build_app(cfg: Config, ctl: InputController) -> web.Application:
+def build_app(cfg: Config, ctl: InputController, custom_presets: list = None) -> web.Application:
     app = web.Application()
     app["cfg"] = cfg
     app["ctl"] = ctl
@@ -1178,7 +1264,9 @@ def build_app(cfg: Config, ctl: InputController) -> web.Application:
     # an object's attributes does not. app["cfg"]/app["ctl"]/app["web_dir"]
     # are set once here before startup and only ever read afterward, so they
     # stay as app keys.
-    app["state"] = State(cfg)
+    state = State(cfg)
+    state.custom_presets = custom_presets
+    app["state"] = state
 
     web_dir = Path(__file__).resolve().parent.parent / "web"
     app["web_dir"] = web_dir
@@ -1219,6 +1307,8 @@ def parse_args():
     p.add_argument("--notify-click", default=None, help="URL opened when the notification is tapped (default: env NOTIFY_CLICK_URL)")
     p.add_argument("--allow-host", action="append", default=None, metavar="NAME",
                    help="extra Host name accepted for browser /ws connections, e.g. a MagicDNS name; repeatable (default: env ALLOW_HOSTS, comma separated)")
+    p.add_argument("--presets", default=None, metavar="PATH",
+                   help="B4: load custom presets from JSON file (absolute path); requires --pin")
     return p.parse_args()
 
 
@@ -1276,6 +1366,10 @@ def main():
     pin = args.pin if args.pin is not None else os.environ.get("ACCESS_PIN")
     pin = pin or None  # normalize "" to None
 
+    # B4: Enforce PIN requirement when presets are enabled
+    if args.presets and not pin:
+        sys.exit("ERROR: --presets requires --pin or ACCESS_PIN to be set")
+
     ntfy = args.ntfy or os.environ.get("NTFY_URL") or None
     click = args.notify_click or os.environ.get("NOTIFY_CLICK_URL") or None
     if ntfy:
@@ -1283,6 +1377,21 @@ def main():
     if click:
         click = _http_url_or_exit(click, "--notify-click / NOTIFY_CLICK_URL")
     allow = args.allow_host if args.allow_host is not None else os.environ.get("ALLOW_HOSTS", "").split(",")
+
+    # B4: Load and validate presets before creating config
+    custom_presets = None
+    if args.presets:
+        # Reject if resolved path is under web/
+        preset_path = Path(args.presets).resolve()
+        web_dir = (Path(__file__).parent.parent / "web").resolve()
+        try:
+            preset_path.relative_to(web_dir)
+            sys.exit(f"ERROR: --presets file must not be under web/ directory: {preset_path}")
+        except ValueError:
+            pass  # Not under web/, good
+        
+        custom_presets = load_presets_file(str(preset_path))
+        log.info("presets: loaded %d custom preset(s)", len(custom_presets))
 
     cfg = Config(
         host=args.host,
@@ -1298,6 +1407,7 @@ def main():
         ntfy=ntfy,
         notify_click=click,
         allow_hosts=tuple(h.strip().lower() for h in allow if h.strip()),
+        presets_path=args.presets,
     )
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -1305,7 +1415,7 @@ def main():
         log.warning("pynput unavailable - input will be a no-op; video streaming still works")
 
     ctl = InputController()
-    app = build_app(cfg, ctl)
+    app = build_app(cfg, ctl, custom_presets)
 
     print_banner(cfg)
 
