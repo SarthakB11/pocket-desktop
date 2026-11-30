@@ -98,6 +98,7 @@ parameters; for `--ntfy`, `--notify-click` and `--allow-host`, run `server.py` d
 | `--ntfy`         | none (or `NTFY_URL`)           | ntfy topic URL; enables `POST /notify`. Treat it as a password  |
 | `--notify-click` | none (or `NOTIFY_CLICK_URL`)   | URL opened when a notification is tapped                        |
 | `--allow-host`   | none (or `ALLOW_HOSTS`)        | Extra host name accepted for `/ws`; repeatable                  |
+| `--presets`      | none                           | JSON file with custom presets (see [Custom Presets](#custom-presets)); requires `--pin` |
 
 Quality, FPS and width can also be changed live from the client's settings panel.
 
@@ -106,6 +107,54 @@ Quality, FPS and width can also be changed live from the client's settings panel
 The laptop sends one HTTP POST to ntfy and the free ntfy phone app shows it. No account, no keys.
 Any script can trigger it, for example when a build or a Claude Code task finishes. Setup, the
 Claude Code hook, iOS notes and privacy are in [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md).
+
+## Custom Presets
+
+Custom presets let you add laptop-specific launchers and text macros to the phone interface without
+editing code. They are defined in a JSON file, loaded once at server startup.
+
+**Requirements**: `--presets <path>` and `--pin` must both be set. The file is code-equivalent
+configuration, so it must be writable only by the laptop owner.
+
+**Example** (`%LOCALAPPDATA%\pocket-desktop\presets.json`):
+
+```json
+{
+  "version": 1,
+  "presets": [
+    {
+      "id": "vscode",
+      "label": "VS Code",
+      "kind": "launch",
+      "argv": ["C:\\Program Files\\Microsoft VS Code\\Code.exe"]
+    },
+    {
+      "id": "pr-review",
+      "label": "PR review",
+      "kind": "text",
+      "text": "Please review the latest diff and list any blockers."
+    }
+  ]
+}
+```
+
+Then run:
+
+```powershell
+python server\server.py --pin 1234 --presets $env:LOCALAPPDATA\pocket-desktop\presets.json
+```
+
+**Launch presets** execute a fixed command with `shell=False`. The phone cannot change arguments.
+Pocket-desktop secrets (PIN, ntfy URL) are stripped from the child environment.
+
+**Text presets** type a bounded single-line string without pressing Enter. Use them for short prompts
+or commands; for longer text, see the roadmap.
+
+**Limits**: 1-20 presets, IDs must not collide with built-ins (`start`, `chrome`, `paste`, etc.),
+and labels are 1-40 characters. Changes require a server restart.
+
+**Security note**: The preset file is intentionally code-equivalent. Do not point it at a file a
+non-owner can write. The phone receives only IDs and labels, never the command or text.
 
 ## Limits of plain HTTP
 
