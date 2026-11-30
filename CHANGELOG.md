@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sticky Ctrl, Alt and Shift, Esc, and F1-F12 keys.
 - Masked in-page PIN prompt.
 - Keep-screen-awake toggle (Screen Wake Lock; unavailable over plain HTTP, and not needed in the Android wrapper).
+- `tools/pd-notify` and `tools/pd-notify.cmd`: run a command and send one generic notification when it finishes, see `docs/NOTIFICATIONS.md`.
+- Collapsible soft-key row for agent CLIs (Enter, Esc, Tab, Shift+Tab, Ctrl+C, Up, Down, y, n, Continue), hidden while the phone keyboard is open. The web client grew by about 2.5 KB.
+- Lightweight `tests/` suite (stdlib `unittest`, run with `python -m unittest discover -s tests -t .`).
 - Phone notifications through ntfy: `POST /notify` on the server, `--ntfy` / `--notify-click` flags, see `docs/NOTIFICATIONS.md`.
 - Origin and Host check on `/ws`, with `--allow-host` / `ALLOW_HOSTS` for MagicDNS names.
 - `docs/ROADMAP.md`: product audit, touch UX research and planned work.
