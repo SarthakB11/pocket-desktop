@@ -1,0 +1,42 @@
+#!/bin/sh
+# pd-notify: run a command, then send one generic "finished" notification.
+#
+#   pd-notify make build
+#   PD_LABEL=nightly pd-notify ./train.sh
+#
+# The message holds only status, exit code, duration and the optional PD_LABEL.
+# It never includes the command line, paths, environment values or output.
+# If NTFY_URL is set the message goes straight to that URL (use this from WSL);
+# otherwise it goes to the local server's /notify (PD_PORT, default 8765).
+# A failed notification never changes the exit code of the wrapped command.
+
+if [ "$#" -eq 0 ]; then
+    echo "usage: pd-notify COMMAND [ARGS...]" >&2
+    exit 2
+fi
+
+# Survive Ctrl+C so the notification still goes out; the child keeps default handling.
+trap ':' INT TERM
+
+start=$(date +%s)
+"$@"
+rc=$?
+secs=$(( $(date +%s) - start ))
+
+if [ "$rc" -eq 0 ]; then status="Done"; else status="Failed"; fi
+label=$(printf '%s' "${PD_LABEL:-}" | tr -d '\000-\037\177' | cut -c1-40)
+[ -n "$label" ] && label="$label: "
+msg="${label}${status}: exit $rc in $((secs / 60))m $((secs % 60))s"
+
+if command -v curl >/dev/null 2>&1; then
+    if [ -n "${NTFY_URL:-}" ]; then
+        # URL goes in via a config on stdin so it never shows up in the process list.
+        printf 'url = "%s"\n' "$NTFY_URL" |
+            curl -sS -K - -o /dev/null --connect-timeout 3 -m 5 --data-raw "$msg" >/dev/null 2>&1
+    else
+        curl -sS -o /dev/null --connect-timeout 3 -m 5 -H 'X-Notify: 1' \
+            --data-raw "$msg" "http://127.0.0.1:${PD_PORT:-8765}/notify" >/dev/null 2>&1
+    fi
+fi
+
+exit "$rc"
