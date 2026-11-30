@@ -455,6 +455,17 @@
         color: #8993a6;
       }
 
+      /* ---------- agent CLI soft keys (collapsible, hidden while the phone keyboard is open) ---------- */
+      #agentKeys {
+        border-top: 1px solid #1f2430;
+      }
+      #app.kb #agentKeys {
+        display: none;
+      }
+      #agentKeys.hidden {
+        display: none;
+      }
+
       /* ---------- settings panel (overlay) ---------- */
       #settings {
         position: fixed;
@@ -668,6 +679,17 @@
           &#955; CC
         </button>
         <button
+          id="agentKeysToggle"
+          class="iconbtn"
+          aria-pressed="false"
+          aria-expanded="false"
+          aria-controls="agentKeys"
+          aria-label="Agent CLI keys"
+          title="Agent CLI keys"
+        >
+          Keys
+        </button>
+        <button
           id="zoomResetBtn"
           class="iconbtn"
           aria-label="Reset zoom"
@@ -771,6 +793,7 @@
           </div>
         </div>
         <div id="fkeys" class="scrollstrip hidden"></div>
+        <div id="agentKeys" class="scrollstrip hidden" role="toolbar" aria-label="Agent CLI keys"></div>
         <div id="ccPalette" class="hidden">
           <div id="ccEssential" class="scrollstrip"></div>
           <div id="ccMoreRow">
@@ -946,6 +969,8 @@
         var ccEssential = document.getElementById("ccEssential");
         var ccMore = document.getElementById("ccMore");
         var ccMoreToggle = document.getElementById("ccMoreToggle");
+        var agentKeysRow = document.getElementById("agentKeys");
+        var agentKeysToggle = document.getElementById("agentKeysToggle");
         var zoomResetBtn = document.getElementById("zoomResetBtn");
         var installBanner = document.getElementById("installBanner");
         var appEl = document.getElementById("app");
@@ -2484,6 +2509,21 @@
           { label: "#", action: { text: "#" } },
         ];
 
+        /* Fixed soft keys for agent CLIs. y and n are key events, not text,
+         * so phone autocorrect cannot touch them. */
+        var AGENT_KEYS = [
+          { label: "Enter", action: { key: "enter" } },
+          { label: "Esc", action: { key: "esc" } },
+          { label: "Tab", action: { key: "tab" } },
+          { label: "Shift+Tab", action: { combo: ["shift", "tab"] } },
+          { label: "Ctrl+C", action: { combo: ["ctrl", "c"] } },
+          { label: "Up", aria: "Up arrow", action: { key: "up" } },
+          { label: "Down", aria: "Down arrow", action: { key: "down" } },
+          { label: "y", aria: "Letter y", action: { key: "y" } },
+          { label: "n", aria: "Letter n", action: { key: "n" } },
+          { label: "Continue", aria: "Type continue and press Enter", action: { chord: [{ text: "continue" }, { key: "enter" }] } },
+        ];
+
         /* Chords are serialized through a module-level FIFO queue so two
          * rapid chord-button taps never interleave their steps: one chord's
          * steps always finish (via chained setTimeouts) before the next
@@ -2536,6 +2576,7 @@
             b.type = "button";
             b.className = "qkbtn ccbtn";
             b.textContent = item.label;
+            if (item.aria) b.setAttribute("aria-label", item.aria);
             b.addEventListener("click", function () {
               runCCAction(item.action);
             });
@@ -2544,6 +2585,12 @@
         }
 
         buildCCRow(ccEssential, CC_ESSENTIAL);
+        buildCCRow(agentKeysRow, AGENT_KEYS);
+        agentKeysToggle.addEventListener("click", function () {
+          var show = agentKeysRow.classList.toggle("hidden") === false;
+          agentKeysToggle.setAttribute("aria-pressed", show ? "true" : "false");
+          agentKeysToggle.setAttribute("aria-expanded", show ? "true" : "false");
+        });
         buildCCRow(ccMore, CC_MORE);
 
         if (ccToggle && ccPalette) {
@@ -2675,6 +2722,14 @@
             if (rest.length > 0) sendJSON({ t: "text", text: rest });
             resetKbField();
           }
+        });
+
+        /* The row would eat viewport height next to the phone keyboard, so hide it while the field has focus. */
+        kbInput.addEventListener("focus", function () {
+          document.getElementById("app").classList.toggle("kb", true);
+        });
+        kbInput.addEventListener("blur", function () {
+          document.getElementById("app").classList.toggle("kb", false);
         });
 
         kbInput.addEventListener("blur", function () {
