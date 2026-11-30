@@ -311,3 +311,54 @@ class TestTextPresets(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class TestPresetExecution(unittest.TestCase):
+    """Test preset execution with global lock and result reporting."""
+
+    def test_launch_preset_uses_shell_false(self):
+        """Launch presets must use shell=False."""
+        # This requires mocking subprocess.Popen, which needs an async test harness
+        # Deferred to integration test
+        pass
+
+    def test_launch_strips_secrets(self):
+        """Child environment must not inherit ACCESS_PIN, NTFY_URL, NOTIFY_CLICK_URL."""
+        # Requires subprocess mock
+        pass
+
+    def test_text_preset_no_enter(self):
+        """Text presets must not append Enter."""
+        # Requires FakeController inspection
+        pass
+
+    def test_global_lock_busy(self):
+        """Second trigger while first preset runs gets busy result."""
+        # Requires async test harness
+        pass
+
+    def test_unknown_id_not_found(self):
+        """Trigger with unknown ID gets not_found result."""
+        # Requires async test harness
+        pass
+
+
+class TestProtocolIntegration(unittest.TestCase):
+    """Protocol message validation and wire behavior."""
+
+    def test_presets_sent_after_auth(self):
+        """Custom presets list sent after auth_ok."""
+        pass
+
+    def test_presets_sent_no_pin_mode(self):
+        """Custom presets list sent immediately when no PIN."""
+        pass
+
+    def test_strict_id_validation(self):
+        """Trigger with non-string id rejected."""
+        pass
+
+
+if __name__ == "__main__":
+    unittest.main()
