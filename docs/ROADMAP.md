@@ -301,11 +301,61 @@ A4, A6, A5, A7, A8. A4 and A6 are independent server-side items and can ship in 
 - Accounts, a relay or cloud service of our own.
 - Any public-internet exposure, port forwarding or tunneling service.
 
-## 5. Tier B -- personalized (TBD)
+## 5. Tier B -- personalized (experimental)
 
-To be filled last, from the owner's own recent laptop usage (which apps they launch remotely, which
-shortcuts they repeat, what they actually need notifications for), so these features reflect real
-use, not guesses.
+These are inferred from the owner's own usage over roughly the last two months. They are ideas to
+test, not commitments, and each one must still pass the "lightweight" bar of section 4.
+
+### What the data was, and was not
+
+Sources, all local and read-only: shell history (about 1.6k lines), commit timestamps and changed
+file types across 47 local repositories, the assistant workspace's dated work summaries, recently
+modified file types, and which dev tools are installed. Only counts and categories were used; no
+file contents, names, hosts or credentials are recorded here.
+
+What it could not tell me:
+
+- This machine is a Linux (WSL2) environment. The Windows laptop that pocket-desktop actually
+  controls is probably the host of this WSL instance, but its own app launches, window usage,
+  browser history and shortcuts are invisible from here. Anything about Windows-side apps (Excel,
+  a browser, PDF viewers) is inferred from the files produced, not observed.
+- No notification history exists, so "what deserves a ping" is a guess from job types.
+- Shell history has no timestamps, so command counts show mix, not when things ran.
+- Nothing shows what the owner does from the phone today, as that has not run on a real phone yet.
+
+### Usage profile (aggregate)
+
+- Terminal work is dominated by AI coding CLIs: about 450 of 1.6k history lines (roughly 28%) start
+  or resume an agent session; `cd` is the next largest at about 530 lines, then package-manager
+  commands (about 170, mostly npm) and `tmux` (9 lines).
+- Commits (about 335 in 60 days, spread over about 9 active repos out of 47, one of them producing about a third) land in every part of the
+  day: about 12% before 06:00, 30% in the morning, 26% in the afternoon, 32% in the evening. Thursday
+  is busiest (about 25%); Monday is quietest (about 3%). Weekends are used (about 31%).
+- Languages by changed files: Python far ahead (about 2.4k files), then Markdown, JSON, YAML and
+  some JS/TS. Other file types in recent work: HTML (about 35), PDF (about 25), CSV (about 18),
+  XLSX (about 8), plus many `.log` files (about 40).
+- Recent assistant summaries are mostly long optimization or data-processing runs, spreadsheet
+  deliverables, HTML review pages, and merge-request work.
+- Memory is routinely tight on this machine, so a remote viewer that stays cheap matters.
+
+### Ranked features
+
+| Rank | Feature | Evidence from usage | Effort | Lightweight impact |
+| --- | --- | --- | --- | --- |
+| B1 | **"Command finished" notifier**: a one-line `pd-notify -- <command>` wrapper (and a shell function) that runs a command and sends the exit status and duration through the existing `/notify` | Long solver and data runs are the dominant recent workload; work happens at all hours, including evenings and weekends, so the owner is often away from the screen while a job runs | S | Zero client change, zero new dependency; builds on shipped ntfy support |
+| B2 | **Terminal-first view**: a "text mode" that crops and zooms to the active terminal window and re-sends it at higher JPEG quality and lower FPS | About 28% of shell history is agent CLIs and a large share is plain `cd`/`ls`/`git`; the phone is mostly reading scrolling text | M | Lower bandwidth than full-screen streaming; one crop request in the protocol |
+| B3 | **Soft keys for agent CLIs**: configurable preset row with Enter, Esc, Tab, Shift+Tab, Ctrl+C, Up/Down, "y", "n", "continue" | Agent CLIs are the most frequent terminal command; they need approval keystrokes and interrupts that phone keyboards make awkward | S | Client only, a few dozen lines on top of the sticky-modifier work |
+| B4 | **User-defined presets stored on the server** (JSON file): app launchers and text macros, editable from the phone | Repeated actions are narrow and personal (a handful of tools, repeated prompts); hard-coded presets cannot follow that | S-M | Small server endpoint and client list; replaces hard-coded macros |
+| B5 | **Follow-text auto-pan**: keep the caret or the last-changed screen region in view while zoomed | Reading scrolling output at high zoom means constant manual panning; changed-region detection already exists as the idle-frame skip | M | Reuses frame-diff work already done server-side; tiny client logic |
+| B6 | **Window switcher list**: a list of open windows with tap-to-focus, instead of Alt+Tab guessing | Work spans several terminals, an editor and a browser at once, usually in different tmux or window contexts | M | One `EnumWindows` call on demand; no polling |
+| B7 | **Two-way clipboard / send text**: paste long text from the phone to the laptop and fetch the laptop clipboard | Frequent long prompts and commands are typed or pasted; typing them on a touch keyboard is the slowest part | S (send only), M (two-way) | Send-text works over plain HTTP; two-way needs HTTPS (Clipboard API) |
+| B8 | **Quick file pull**: tap to download a recent file from a pinned folder (a CSV, XLSX, PDF or HTML report) to the phone | Deliverables are mostly spreadsheets, PDFs and HTML pages; the recurring need is to check or forward one, not edit it | M | One read-only endpoint on a whitelisted folder; no remote editing |
+| B9 | **Log tail card**: tail the last N lines of a chosen log file as plain text in a panel, without streaming the screen | Many `.log` files appear in recent work; checking "is it still running, did it error" rarely needs pixels | M | Text only, a few KB per refresh; much cheaper than video for status checks |
+| B10 | **Battery-friendly low-power mode**: auto-drop to 2 FPS and small width after 30 s of no input, return on touch | Sessions are long and spread over the day; most are watching, not driving | S | Client-side timer plus an existing quality message; saves phone and laptop battery |
+| B11 | **Per-event notification rules**: notify on window title change, process exit, or an idle-to-active screen change, each toggled from the phone | Needed to cover jobs not started through B1 (for example one begun in an agent session) | L | Process/window watchers are the heavy part; keep opt-in and polling-free where possible |
+
+Order of work: B1 and B3 first (smallest, highest daily payoff), then B10, B4 and B7, then B2 and
+B9, then B5, B6 and B8. B11 only if B1 turns out not to be enough.
 
 ## Sources
 
