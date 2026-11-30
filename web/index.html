@@ -941,6 +941,7 @@
           </div>
         </form>
       </div>
+      <div id="termStatus" aria-live="polite" aria-atomic="true" style="position:absolute;left:-9999px;"></div>
       <div id="dock" role="toolbar" aria-label="Controls">
         <button id="dockToggle" aria-label="Controls" aria-expanded="false">
           &#9776;
@@ -952,6 +953,9 @@
           <button class="dockbtn" id="dkFit" aria-label="Fit whole screen">Fit</button>
           <button class="dockbtn" id="dk11" aria-label="Actual size, 1 to 1">1:1</button>
           <button class="dockbtn" id="dkCenter" aria-label="Recenter on cursor">&#8982;</button>
+          <button class="dockbtn" id="dkTerm" aria-label="Terminal view" aria-pressed="false" disabled>Term</button>
+          <button class="dockbtn" id="dkTermSave" aria-label="Save terminal view">Save</button>
+          <button class="dockbtn" id="dkTermClear" aria-label="Clear terminal view" disabled>Clr</button>
           <button class="dockbtn" id="dkMode" aria-label="Touch mode: click or pan" aria-pressed="false">Click</button>
           <button class="dockbtn" id="dkBars" aria-label="Show or hide bars" aria-pressed="false">&#9974;</button>
           <button class="dockbtn" id="dkLowPower" aria-label="Low-power mode" aria-pressed="false">&#128267;</button>
@@ -1444,6 +1448,7 @@
               startWatchdog(); // only sent to authenticated clients
               streamInfo = msg;
               layoutCanvas();
+              tvOnSourceChange(); // revalidate a saved terminal rect against the (possibly new) source size
               if (!infoSeen) {
                 infoSeen = true;
                 applyServerQDefaults(msg.q);
@@ -1738,6 +1743,9 @@
           // transform against the new base box.
           clampView();
           applyViewTransform();
+          // Terminal view recomputes its fit from the saved source rectangle
+          // whenever the base box changes (rotate/resize/orientation/immersive).
+          if (terminalActive && terminalRect) tvFitRect(terminalRect);
         }
 
         /* =========================================================================
@@ -2061,9 +2069,9 @@
           sendKeyMods("esc");
         });
         document.getElementById("dkRot").addEventListener("click", toggleRotate);
-        document.getElementById("dkFit").addEventListener("click", viewFit);
-        document.getElementById("dk11").addEventListener("click", viewActual);
-        document.getElementById("dkCenter").addEventListener("click", viewRecenter);
+        document.getElementById("dkFit").addEventListener("click", function () { tvDeactivate(); viewFit(); });
+        document.getElementById("dk11").addEventListener("click", function () { tvDeactivate(); viewActual(); });
+        document.getElementById("dkCenter").addEventListener("click", function () { tvRecenter(); });
         document.getElementById("dkBars").addEventListener("click", function () {
           setImmersive(!immersiveActive);
         });
@@ -3484,6 +3492,277 @@
             installBanner.classList.add("hidden");
           }
         }
+
+        /* =========================================================================
+         * B2: client-local terminal viewport
+         *
+         * A user frames a terminal once (pan/zoom, then Save) and returns to a
+         * screen-filling view of that region with one tap. The saved rectangle
+         * is a NORMALIZED rect {x,y,w,h} in [0,1] over the unrotated full-desktop
+         * source image, so it is stable across phone size, rotation and a plain
+         * resolution change. Activation only recomputes the SHARED view transform
+         * (viewScale/viewTx/viewTy); mapLayer() already inverts exactly that, so
+         * input mapping stays identical at every rotation with the view on or off.
+         *
+         * The server keeps capturing and sending the whole desktop unchanged:
+         * this sends no stream command and is independent of low-power mode (B10).
+         * Nothing restores automatically on load, and corrupt/stale/mismatched
+         * storage falls back to the full desktop without throwing.
+         * ========================================================================= */
+        var TERM_KEY = "mla_term";
+        var TERM_VERSION = 1;
+        var TERM_MIN = 0.03; // smallest normalized rect side we will save/restore
+        var TERM_AR_TOL = 0.05; // source aspect-ratio drift that invalidates a saved rect
+
+        var dkTermBtn = document.getElementById("dkTerm");
+        var dkTermSaveBtn = document.getElementById("dkTermSave");
+        var dkTermClearBtn = document.getElementById("dkTermClear");
+        var termStatus = document.getElementById("termStatus");
+
+        var terminalRect = null; // {x,y,w,h} normalized source space, or null
+        var terminalActive = false;
+        var termPrevView = null; // {scale,tx,ty} captured on entry, for exact restore
+
+        function tvClamp01(v) {
+          return v < 0 ? 0 : v > 1 ? 1 : v;
+        }
+
+        /* Validate and clamp a normalized rect. Returns a clamped rect or null. */
+        function tvNormalizeRect(r) {
+          if (!r) return null;
+          var x = +r.x,
+            y = +r.y,
+            w = +r.w,
+            h = +r.h;
+          if (!(isFinite(x) && isFinite(y) && isFinite(w) && isFinite(h)))
+            return null;
+          if (w < TERM_MIN || h < TERM_MIN || w > 1 || h > 1) return null;
+          x = tvClamp01(x);
+          y = tvClamp01(y);
+          if (x + w > 1) x = 1 - w;
+          if (y + h > 1) y = 1 - h;
+          if (x < 0 || y < 0) return null;
+          return { x: x, y: y, w: w, h: h };
+        }
+
+        function tvSourceAspect() {
+          return canvas.width && canvas.height ? canvas.width / canvas.height : 0;
+        }
+
+        /* Parse and validate stored JSON against the current source aspect ratio.
+         * Returns a clamped rect, or null on anything unknown, corrupt or stale. */
+        function tvParseStored(raw, curAr) {
+          if (!raw) return null;
+          var d;
+          try {
+            d = JSON.parse(raw);
+          } catch (e) {
+            return null;
+          }
+          if (!d || d.version !== TERM_VERSION) return null;
+          if (!isFinite(d.ar) || d.ar <= 0) return null;
+          var rect = tvNormalizeRect(d.rect);
+          if (!rect) return null;
+          // A materially changed desktop shape invalidates the old framing.
+          if (curAr > 0 && Math.abs(d.ar - curAr) / curAr > TERM_AR_TOL)
+            return null;
+          return rect;
+        }
+
+        function tvLoad() {
+          var raw = null;
+          try {
+            raw = localStorage.getItem(TERM_KEY);
+          } catch (e) {}
+          terminalRect = tvParseStored(raw, tvSourceAspect());
+          tvRenderControls();
+        }
+
+        function tvSave(rect) {
+          terminalRect = rect;
+          try {
+            localStorage.setItem(
+              TERM_KEY,
+              JSON.stringify({ version: TERM_VERSION, ar: tvSourceAspect(), rect: rect }),
+            );
+          } catch (e) {}
+        }
+
+        function tvClear() {
+          terminalRect = null;
+          try {
+            localStorage.removeItem(TERM_KEY);
+          } catch (e) {}
+        }
+
+        /* The source region currently visible through the stage, normalized to
+         * [0,1]. Derived from the base rect + the current view transform (the same
+         * quantities mapLayer uses), so it introduces no new coordinate path. */
+        function tvVisibleRect() {
+          var b = getBaseRect(),
+            sr = b.stageRect;
+          var w = b.width * viewScale,
+            h = b.height * viewScale;
+          if (w <= 0 || h <= 0) return null;
+          var x0 = tvClamp01((sr.left - (b.left + viewTx)) / w),
+            y0 = tvClamp01((sr.top - (b.top + viewTy)) / h),
+            x1 = tvClamp01((sr.right - (b.left + viewTx)) / w),
+            y1 = tvClamp01((sr.bottom - (b.top + viewTy)) / h);
+          return tvNormalizeRect({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+        }
+
+        /* Fit a saved source rect into the stage by setting ONLY the shared view
+         * transform. Capped at VIEW_MAX_SCALE, then clamped on-screen. */
+        function tvFitRect(r) {
+          var b = getBaseRect(),
+            sr = b.stageRect;
+          var sx = sr.width / (r.w * b.width),
+            sy = sr.height / (r.h * b.height);
+          var s = Math.min(sx, sy);
+          s = Math.min(VIEW_MAX_SCALE, Math.max(VIEW_MIN_SCALE, s));
+          viewScale = s;
+          var nx = r.x + r.w / 2,
+            ny = r.y + r.h / 2;
+          viewTx = (sr.left + sr.right) / 2 - b.left - nx * b.width * viewScale;
+          viewTy = (sr.top + sr.bottom) / 2 - b.top - ny * b.height * viewScale;
+          clampView();
+          applyViewTransform();
+        }
+
+        function tvAnnounce(msg) {
+          if (termStatus) termStatus.textContent = msg;
+        }
+
+        function tvRenderControls() {
+          var have = !!terminalRect;
+          dkTermBtn.setAttribute("aria-pressed", terminalActive ? "true" : "false");
+          dkTermBtn.disabled = !have && !terminalActive;
+          dkTermBtn.setAttribute("aria-disabled", dkTermBtn.disabled ? "true" : "false");
+          dkTermSaveBtn.setAttribute(
+            "aria-label",
+            terminalActive ? "Update terminal view" : "Save terminal view",
+          );
+          dkTermSaveBtn.textContent = terminalActive ? "Upd" : "Save";
+          dkTermClearBtn.disabled = !have;
+          dkTermClearBtn.setAttribute("aria-disabled", have ? "false" : "true");
+        }
+
+        /* Exit terminal view WITHOUT restoring the prior view (used by Fit/1:1,
+         * which then set their own view). Clears the pressed state only. */
+        function tvDeactivate() {
+          if (!terminalActive) return;
+          terminalActive = false;
+          termPrevView = null;
+          tvRenderControls();
+          tvAnnounce("Terminal view off");
+        }
+
+        /* Enter or leave terminal view. Leaving restores the exact ordinary view
+         * (scale/pan) captured on entry. */
+        function tvSetActive(on) {
+          if (on) {
+            var cur = tvValidRectForUse();
+            if (!cur) {
+              tvAnnounce("Save a terminal view first");
+              return;
+            }
+            if (!terminalActive)
+              termPrevView = { scale: viewScale, tx: viewTx, ty: viewTy };
+            terminalActive = true;
+            tvFitRect(cur);
+            tvRenderControls();
+            tvAnnounce("Terminal view on");
+          } else {
+            if (!terminalActive) return;
+            terminalActive = false;
+            if (termPrevView) {
+              viewScale = termPrevView.scale;
+              viewTx = termPrevView.tx;
+              viewTy = termPrevView.ty;
+              termPrevView = null;
+              clampView();
+              applyViewTransform();
+            }
+            tvRenderControls();
+            tvAnnounce("Terminal view off");
+          }
+        }
+
+        /* Re-validate the saved rect against the CURRENT source aspect ratio
+         * before every use. A materially changed desktop drops it and falls back
+         * to the full desktop safely. */
+        function tvValidRectForUse() {
+          if (!terminalRect) return null;
+          var raw = null;
+          try {
+            raw = localStorage.getItem(TERM_KEY);
+          } catch (e) {}
+          var rect = tvParseStored(raw, tvSourceAspect());
+          if (!rect) {
+            terminalRect = null;
+            tvRenderControls();
+            tvAnnounce("Desktop changed, save the terminal view again");
+            return null;
+          }
+          terminalRect = rect;
+          return rect;
+        }
+
+        /* Recenter: while active, recenter on the saved rectangle; otherwise the
+         * ordinary recenter-on-cursor. Never changes the pressed state. */
+        function tvRecenter() {
+          if (terminalActive && terminalRect) {
+            viewCenterOn(terminalRect.x + terminalRect.w / 2, terminalRect.y + terminalRect.h / 2);
+          } else {
+            viewRecenter();
+          }
+        }
+
+        function tvSaveAction() {
+          var r = tvVisibleRect();
+          if (!r) {
+            tvAnnounce("Nothing to save");
+            return;
+          }
+          tvSave(r);
+          tvRenderControls();
+          tvAnnounce(terminalActive ? "Terminal view updated" : "Terminal view saved");
+        }
+
+        /* Clear the saved rectangle and return to the full desktop. */
+        function tvClearAction() {
+          var wasActive = terminalActive;
+          tvClear();
+          terminalActive = false;
+          termPrevView = null;
+          tvRenderControls();
+          if (wasActive) viewFit();
+          tvAnnounce("Terminal view cleared");
+        }
+
+        /* Source frame dimensions may have changed (first info, reconnect, a
+         * server width change). Revalidate; if active and still valid, refit to
+         * the new size; if now stale, fall back to the full desktop. */
+        function tvOnSourceChange() {
+          if (!terminalRect && !terminalActive) return;
+          var rect = tvValidRectForUse();
+          if (!terminalActive) return;
+          if (rect) {
+            tvFitRect(rect);
+          } else {
+            terminalActive = false;
+            termPrevView = null;
+            tvRenderControls();
+            viewFit();
+          }
+        }
+
+        dkTermBtn.addEventListener("click", function () {
+          tvSetActive(!terminalActive);
+        });
+        dkTermSaveBtn.addEventListener("click", tvSaveAction);
+        dkTermClearBtn.addEventListener("click", tvClearAction);
+        tvLoad();
 
         /* =========================================================================
          * Boot
