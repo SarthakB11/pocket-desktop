@@ -781,6 +781,12 @@ async def ws_handler(request: web.Request):
     finally:
         state.clients.discard(client)
         log.info("client disconnected: %s", client.peer)
+        # Reset stream params to config defaults when last authenticated client disconnects,
+        # so low-power settings don't leak to the next client.
+        if not any(c.authed for c in state.clients):
+            state.fps = cfg.fps
+            state.quality = cfg.quality
+            state.target_width = cfg.width
 
     return ws
 
