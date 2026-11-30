@@ -280,9 +280,8 @@ A4, A6, A5, A7, A8. A4 and A6 are independent server-side items and can ship in 
 - Follow-cursor / follow-caret auto-pan.
 - Frame dropping and adaptive quality for slow links (skip send when the previous is pending).
 - Multi-monitor switcher in the client instead of `--monitor`.
-- Clipboard: send-text field now; two-way sync only when on HTTPS (Clipboard API is secure-context).
-- Presets: user-defined, stored on the server (JSON file) instead of hard-coded macro lists.
-- Per-app launch via `os.startfile` or shell instead of typing in the Start menu.
+- Clipboard: send-text field now DONE (B7: single-line Unicode injection, no Enter). Clipboard readback DONE (B7: opt-in with --clipboard-read, one snapshot per explicit tap, read-only). Continuous two-way sync deferred (would need polling or watcher, plus phone clipboard permission, plus auto-copy on result).
+- Presets: user-defined DONE (B4: `--presets <path>` loads laptop-file-only JSON). Per-app launch and phone editing deferred.
 - Connection quality indicator (RTT from `ping`/`pong`, bandwidth).
 - Reconnect backoff reset on network change (`online` event).
 - Haptic tap feedback via `navigator.vibrate` where supported.
@@ -348,7 +347,7 @@ What it could not tell me:
 | B4 | ~~**User-defined presets stored on the server** (JSON file): app launchers and text macros~~ **SHIPPED** (narrowed: laptop-file-only, startup load, read-only phone surface) | Repeated actions are narrow and personal (a handful of tools, repeated prompts); hard-coded presets cannot follow that | S-M | Small server endpoint and client list; replaces hard-coded macros. **Shipped without phone editing, hot reload, long paste and programmable macros; those deferred.** |
 | B5 | **Follow-text auto-pan**: keep the caret or the last-changed screen region in view while zoomed | Reading scrolling output at high zoom means constant manual panning; changed-region detection already exists as the idle-frame skip | M | Reuses frame-diff work already done server-side; tiny client logic |
 | B6 | **Window switcher list**: a list of open windows with tap-to-focus, instead of Alt+Tab guessing | Work spans several terminals, an editor and a browser at once, usually in different tmux or window contexts | M | One `EnumWindows` call on demand; no polling |
-| B7 | **Two-way clipboard / send text**: paste long text from the phone to the laptop and fetch the laptop clipboard | Frequent long prompts and commands are typed or pasted; typing them on a touch keyboard is the slowest part | S (send only), M (two-way) | Send-text works over plain HTTP; two-way needs HTTPS (Clipboard API) |
+| B7 | ~~**Two-way clipboard / send text**~~: **DONE** — single-line Unicode send via SendInput (no Enter), opt-in clipboard snapshot with `--clipboard-read` | Frequent long prompts and commands are typed or pasted; typing them on a touch keyboard is the slowest part | S (send only), M (two-way) | Send-text works over plain HTTP; clipboard readback implemented as read-only snapshot, no continuous sync |
 | B8 | **Quick file pull**: tap to download a recent file from a pinned folder (a CSV, XLSX, PDF or HTML report) to the phone | Deliverables are mostly spreadsheets, PDFs and HTML pages; the recurring need is to check or forward one, not edit it | M | One read-only endpoint on a whitelisted folder; no remote editing |
 | B9 | **Log tail card**: tail the last N lines of a chosen log file as plain text in a panel, without streaming the screen | Many `.log` files appear in recent work; checking "is it still running, did it error" rarely needs pixels | M | Text only, a few KB per refresh; much cheaper than video for status checks |
 | B10 | **Battery-friendly low-power mode**: auto-drop to 2 FPS and small width after 30 s of no input, return on touch | Sessions are long and spread over the day; most are watching, not driving | S | Client-side timer plus an existing quality message; saves phone and laptop battery |

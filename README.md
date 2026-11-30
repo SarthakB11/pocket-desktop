@@ -29,6 +29,8 @@ anywhere over Tailscale.
   page is in the background and checks again on resume
 - **Masked PIN entry** in the page
 - **Keep screen awake** toggle (Screen Wake Lock, where the browser allows it)
+- **Text transfer**: send single-line Unicode text from phone to the focused Windows app without pressing Enter; works for long passwords, prompts, or commands that need review before submission
+- **Clipboard snapshot**: fetch the current Windows clipboard text to the phone with one explicit tap (opt-in with `--clipboard-read`, requires PIN); read-only, no sync or polling
 - **Phone notifications** through [ntfy](https://ntfy.sh): see [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md)
 - **Origin check** on the WebSocket, so other web pages cannot drive your desktop
 - Preset buttons for the Start menu, Explorer, Chrome, a terminal, Claude Code, window switching and more
@@ -197,6 +199,10 @@ PIN. Treat it that way.
   data on a lost phone, and change the PIN.
 - **There is no TLS.** Traffic, including the PIN, is plaintext. Use a trusted LAN or Tailscale, which
   encrypts the link. **Never port-forward 8765 to the internet.**
+- **Clipboard readback is off by default.** Enable it with `--clipboard-read` (requires `--pin`). It
+  fetches one snapshot of the Windows clipboard text when you explicitly tap the button. The PIN and
+  clipboard content travel unencrypted on plain HTTP. Clipboard text may contain passwords or tokens,
+  so use Tailscale or a trusted LAN for sensitive clipboard use.
 
 There is no user separation and no audit log. The PIN and the network boundary are the whole model.
 

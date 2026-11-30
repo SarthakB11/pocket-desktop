@@ -54,6 +54,9 @@ param(
 
     # Forwarded as: --claude <value>   (command the Claude preset types)
     [string]$Claude,
+    
+    # Forwarded as: --clipboard-read (switch, B7 feature requiring PIN)
+    [switch]$ClipboardRead,
 
     # Print usage and exit
     [switch]$Help
@@ -282,6 +285,7 @@ if ($PSBoundParameters.ContainsKey('Monitor'))  { $serverArgs.Add('--monitor'); 
 if ($PSBoundParameters.ContainsKey('Chrome'))    { $serverArgs.Add('--chrome');   $serverArgs.Add($Chrome) }
 if ($PSBoundParameters.ContainsKey('Terminal'))  { $serverArgs.Add('--terminal'); $serverArgs.Add($Terminal) }
 if ($PSBoundParameters.ContainsKey('Claude'))    { $serverArgs.Add('--claude');   $serverArgs.Add($Claude) }
+if ($ClipboardRead)                              { $serverArgs.Add('--clipboard-read') }
 
 # ---------------------------------------------------------------------------
 # 5. Loudly warn if no PIN was given - this is the single biggest security

@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Origin and Host check on `/ws`, with `--allow-host` / `ALLOW_HOSTS` for MagicDNS names.
 - `docs/ROADMAP.md`: product audit, touch UX research and planned work.
 - **Custom presets (B4)**: `--presets <path>` loads laptop-file-only launchers and text macros at startup. Launch presets execute with `shell=False` and stripped secrets; text presets type bounded single-line strings without Enter. Requires `--pin`. Phone receives only IDs and labels; cannot edit, parameterize or reorder. Dynamic preset strip with accessible status announcements.
+- **Text transfer (B7)**: send single-line Unicode text (up to 16 KiB) from phone to the focused Windows app via `SendInput` with `KEYEVENTF_UNICODE`. Never presses Enter. Preserves all accepted characters exactly. Rejects control characters (CR, LF, tab, NUL, C0/C1). One transfer sheet with byte counter, accessible status, and copy fallback for plain HTTP. Available after authentication on Windows with pynput.
+- **Clipboard snapshot (B7)**: fetch the current Windows `CF_UNICODETEXT` clipboard once per explicit tap. Opt-in with `--clipboard-read` (requires `--pin`). Read-only (never modifies clipboard). One 60-second timeout, cleared on close/hide/disconnect. Clipboard text may contain passwords; plaintext warning shown. Available only when server started with the flag.
 
 ### Changed
 
@@ -30,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rotation follows the device's shape instead of the momentary viewport.
 - README rewritten for the current product; it states the plain-HTTP limits (no service worker, no Web Push) and that the Tailscale URL is printed by `start.ps1`, not by the server.
 - `docs/ARCHITECTURE.md` updated for the code above.
-- The web client grew from about 69 KB to about 105 KB, still one file with no dependencies.
+- The web client grew from about 69 KB to about 105 KB (B4 added 2.5 KB, B7 added ~6 KB), still one file with no dependencies.
 
 ### Fixed
 

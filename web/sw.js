@@ -1,6 +1,6 @@
 // Minimal service worker: network-first shell (falls back to cache offline),
 // network-passthrough for everything else.
-const CACHE = "laptop-remote-v6";
+const CACHE = "laptop-remote-v7";  // B7: bumped for text/clipboard transfer UI
 const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
