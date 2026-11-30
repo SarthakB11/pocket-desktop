@@ -36,7 +36,7 @@ class FakeController:
 
 def make_config(**overrides):
     base = dict(host="127.0.0.1", port=0, pin=None, quality=70, fps=15, width=1280,
-                monitor=1, chrome="chrome", terminal="wt", claude="claude")
+                monitor=1, chrome="chrome", terminal="wt", claude="claude", presets_path=None)
     base.update(overrides)
     return S.Config(**base)
 
@@ -44,4 +44,4 @@ def make_config(**overrides):
 def make_app(ctl=None, **cfg_overrides):
     """Build the real app with a fake controller. Capture is stubbed so no screen is needed."""
     S._grab_frame = lambda i: (_ for _ in ()).throw(RuntimeError("capture disabled in tests"))
-    return S.build_app(make_config(**cfg_overrides), ctl or FakeController())
+    return S.build_app(make_config(**cfg_overrides), ctl or FakeController(), custom_presets=None)

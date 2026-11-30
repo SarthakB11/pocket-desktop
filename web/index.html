@@ -783,6 +783,8 @@
             <span class="ic">&#10006;</span>Close
           </button>
         </div>
+        <div id="customPresets" class="scrollstrip hidden" role="toolbar" aria-label="Custom presets"></div>
+        <div id="presetStatus" aria-live="polite" aria-atomic="true" style="position:absolute;left:-9999px;"></div>
         <div id="quickkeys">
           <button class="qkbtn" data-key="esc">Esc</button>
           <button class="qkbtn" data-key="enter">Enter</button>
@@ -1317,6 +1319,12 @@
               startWatchdog();
               authFailCount = 0;
               if (!frameEverDrawn) setHint("Waiting for stream…");
+              break;
+            case "presets":
+              handleCustomPresets(msg.items || []);
+              break;
+            case "preset_result":
+              handlePresetResult(msg);
               break;
             case "auth_fail":
               authed = false;
@@ -2473,6 +2481,84 @@
             });
           },
         );
+
+        /* B4: Custom presets - dynamic rendering with safe DOM insertion */
+        var customPresetsContainer = document.getElementById("customPresets");
+        var presetStatusEl = document.getElementById("presetStatus");
+        var activePresetBtn = null; // track button being executed for disable state
+
+        function handleCustomPresets(items) {
+          // Clear old custom presets
+          while (customPresetsContainer.firstChild) {
+            customPresetsContainer.removeChild(customPresetsContainer.firstChild);
+          }
+          
+          if (!items || items.length === 0) {
+            customPresetsContainer.classList.add("hidden");
+            return;
+          }
+
+          customPresetsContainer.classList.remove("hidden");
+          
+          items.forEach(function(preset) {
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "pbtn";
+            btn.setAttribute("data-custom-preset", preset.id);
+            btn.textContent = preset.label; // Safe: textContent never interprets HTML
+            btn.setAttribute("aria-label", preset.label);
+            
+            btn.addEventListener("click", function() {
+              if (btn.disabled) return;
+              activePresetBtn = btn;
+              btn.disabled = true;
+              sendJSON({ t: "preset", id: preset.id });
+              // Re-enable after timeout in case result never arrives
+              setTimeout(function() {
+                if (btn.disabled) {
+                  btn.disabled = false;
+                  activePresetBtn = null;
+                }
+              }, 5000);
+            });
+            
+            customPresetsContainer.appendChild(btn);
+          });
+        }
+
+        function handlePresetResult(msg) {
+          var id = msg.id;
+          var ok = msg.ok;
+          var code = msg.code;
+          
+          // Re-enable the active button
+          if (activePresetBtn) {
+            activePresetBtn.disabled = false;
+            activePresetBtn = null;
+          }
+          
+          // Announce status to screen reader
+          var status = "";
+          if (ok) {
+            var btn = document.querySelector('[data-custom-preset="' + id + '"]') ||
+                      document.querySelector('[data-preset="' + id + '"]');
+            var label = btn ? btn.textContent.trim() : id;
+            status = "Running " + label;
+          } else if (code === "busy") {
+            status = "Preset busy";
+          } else if (code === "failed") {
+            status = "Preset failed";
+          } else if (code === "not_found") {
+            console.warn("Preset not found:", id);
+          }
+          
+          if (status) {
+            presetStatusEl.textContent = status;
+            setTimeout(function() {
+              presetStatusEl.textContent = "";
+            }, 3000);
+          }
+        }
         Array.prototype.forEach.call(
           document.querySelectorAll("[data-key]"),
           function (btn) {

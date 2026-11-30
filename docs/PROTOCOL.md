@@ -38,6 +38,8 @@ Both `server/server.py` and `web/index.html` MUST implement this exactly. Do not
 {"t":"auth_required"}    // sent on connect if a PIN is configured; client must auth before frames flow
 {"t":"auth_ok"}
 {"t":"auth_fail"}        // then server closes
+{"t":"presets","items":[{"id":"<string>","label":"<string>"},...]}  // B4: custom preset list sent after auth (omitted when no --presets)
+{"t":"preset_result","id":"<string>","ok":<bool>,"code":"busy"|"not_found"|"failed"?}  // B4: unicast result for triggered preset (code present only when ok=false)
 {"t":"pong"}
 {"t":"error","msg":"<string>"}
 ```
@@ -58,6 +60,8 @@ Any other single character (`"a"`, `"/"`, `"1"`) = that literal character.
 
 ## PRESETS (server-side macros; use small sleeps between steps)
 
+**Built-in presets** (always available):
+
 | id              | action                                                    |
 | --------------- | --------------------------------------------------------- |
 | `start`         | tap Win                                                   |
@@ -75,9 +79,26 @@ Any other single character (`"a"`, `"/"`, `"1"`) = that literal character.
 
 The app searched-app names (`chrome`, `wt`, `claude`) MUST be overridable via server config so the user can retarget them.
 
+**B4: Custom presets** (optional, requires `--presets <path>` and `--pin`):
+
+Custom presets are laptop-file-only configuration loaded at startup from an explicitly named JSON file.
+The phone receives only preset IDs and labels via the `presets` message after successful auth. It triggers
+a preset by ID, and the server executes the fixed action from its immutable startup snapshot.
+
+- **Launch presets**: `subprocess.Popen(argv, shell=False)` with stripped secrets (ACCESS_PIN, NTFY_URL, NOTIFY_CLICK_URL).
+- **Text presets**: Type one fixed bounded string via `pynput.keyboard.type()`, never pressing Enter.
+- **Global lock**: At most one preset (built-in or custom) runs at a time across all clients.
+- **Result reporting**: Each trigger receives a unicast `preset_result` with fixed codes (busy, not_found, failed).
+
+Custom preset IDs must not collide with built-in IDs. The phone cannot create, edit, or parameterize server presets.
+
 ## Auth flow
 
-1. Client connects. 2. If server has a PIN, it sends `{"t":"auth_required"}` and ignores all input until a valid `{"t":"auth","pin":...}` arrives, then replies `{"t":"auth_ok"}` and starts sending frames. Wrong PIN → `{"t":"auth_fail"}` then close. If no PIN configured, server streams immediately and treats any `auth` message as a no-op `auth_ok`.
+1. Client connects.
+2. If server has a PIN, it sends `{"t":"auth_required"}` and ignores all input until a valid `{"t":"auth","pin":...}` arrives, then replies `{"t":"auth_ok"}`.
+3. After `auth_ok` (or immediately if no PIN), server sends `{"t":"presets","items":[...]}` if custom presets are loaded, then `{"t":"info",...}` and starts sending frames.
+4. Wrong PIN → `{"t":"auth_fail"}` then close.
+5. If no PIN configured, server streams immediately and treats any `auth` message as a no-op `auth_ok`.
 
 ## HTTP endpoints and origin policy
 
