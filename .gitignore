@@ -27,4 +27,7 @@ android/local.properties
 
 # Local-only scripts that generated the README media. Kept on disk for
 # regenerating docs/assets/, deliberately not part of the published project.
-tools/
+tools/*
+# ...except the shipped command-finished wrappers.
+!tools/pd-notify
+!tools/pd-notify.cmd
