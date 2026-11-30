@@ -21,10 +21,13 @@ import ipaddress
 import json
 import logging
 import os
+import re
+import shutil
 import socket
 import sys
 import threading
 import time
+import unicodedata
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -140,6 +143,7 @@ class Config:
     ntfy: Optional[str] = None          # full topic URL; acts as a password, never log it
     notify_click: Optional[str] = None  # tap-to-open link, from config only
     allow_hosts: tuple = ()             # extra Host names accepted for /ws browser connections
+    presets_path: Optional[str] = None  # B4: path to presets JSON file, None means no custom presets
 
 
 @dataclass(eq=False)
@@ -183,6 +187,7 @@ class State:
         self.notify_tokens = NOTIFY_BURST  # token bucket for /notify
         self.notify_stamp = time.monotonic()
         self.notify_tasks = set()
+        self.custom_presets = None    # B4: compiled custom presets list, None when --presets not used
 
 
 NOTIFY_BURST = 5          # token bucket: burst size, refilled at 1 token/s
@@ -288,13 +293,208 @@ class InputController:
 
 
 # ==========================================================================
+# B4 Presets - Laptop-file configuration loader
+# ==========================================================================
+BUILTIN_PRESET_IDS = frozenset([
+    "start", "search", "file_explorer", "chrome", "terminal", "claude",
+    "switch", "task_view", "show_desktop", "close_window", "copy", "paste",
+])
+
+
+def load_presets_file(path: str) -> list:
+    """Load and strictly validate presets JSON at startup. Returns list of
+    compiled preset dicts. Exits with error on any validation failure."""
+    path_obj = Path(path)
+    
+    # Check it's a regular file
+    try:
+        stat = path_obj.stat()
+        if not path_obj.is_file():
+            sys.exit(f"ERROR: --presets path is not a regular file: {path}")
+    except FileNotFoundError:
+        sys.exit(f"ERROR: --presets file not found: {path}")
+    except OSError as e:
+        sys.exit(f"ERROR: cannot stat --presets file: {e}")
+    
+    # Enforce 64 KiB cap
+    if stat.st_size > 64 * 1024:
+        sys.exit(f"ERROR: --presets file too large: {stat.st_size} bytes (max 64 KiB)")
+    
+    # Read and decode as strict UTF-8
+    try:
+        raw = path_obj.read_bytes()
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        sys.exit(f"ERROR: --presets file is not valid UTF-8")
+    except OSError as e:
+        sys.exit(f"ERROR: cannot read --presets file: {e}")
+    
+    # Parse JSON with duplicate-key detection
+    try:
+        doc = json.loads(text, strict=True, parse_constant=_reject_nan_inf)
+        # Detect duplicate keys by re-parsing with object_pairs_hook
+        json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except ValueError as e:
+        sys.exit(f"ERROR: --presets file is not valid JSON: {e}")
+    
+    # Validate top-level structure
+    if not isinstance(doc, dict):
+        sys.exit("ERROR: --presets JSON root must be an object")
+    
+    version = doc.get("version")
+    if version != 1:
+        sys.exit(f"ERROR: --presets unsupported version: {version} (only version 1 is supported)")
+    
+    for key in doc:
+        if key not in ("version", "presets"):
+            sys.exit(f"ERROR: --presets unknown top-level key: {key!r}")
+    
+    presets_raw = doc.get("presets")
+    if not isinstance(presets_raw, list):
+        sys.exit("ERROR: --presets 'presets' field must be an array")
+    
+    # Validate count
+    if len(presets_raw) < 1:
+        sys.exit("ERROR: --presets must contain at least 1 preset")
+    if len(presets_raw) > 20:
+        sys.exit(f"ERROR: --presets too many presets: {len(presets_raw)} (max 20)")
+    
+    # Validate and compile each preset
+    seen_ids = set()
+    compiled = []
+    
+    for idx, entry in enumerate(presets_raw):
+        if not isinstance(entry, dict):
+            sys.exit(f"ERROR: --presets entry {idx} is not an object")
+        
+        # Validate id
+        preset_id = entry.get("id")
+        if not isinstance(preset_id, str):
+            sys.exit(f"ERROR: --presets entry {idx} 'id' must be a string")
+        if not re.match(r"^[a-z][a-z0-9_-]{0,31}$", preset_id):
+            sys.exit(f"ERROR: --presets entry {idx} 'id' invalid: {preset_id!r}")
+        if preset_id in seen_ids:
+            sys.exit(f"ERROR: --presets duplicate id: {preset_id!r}")
+        if preset_id in BUILTIN_PRESET_IDS:
+            sys.exit(f"ERROR: --presets id collides with built-in: {preset_id!r}")
+        seen_ids.add(preset_id)
+        
+        # Validate label
+        label = entry.get("label")
+        if not isinstance(label, str):
+            sys.exit(f"ERROR: --presets entry {idx} 'label' must be a string")
+        label = label.strip()
+        if not (1 <= len(label) <= 40):
+            sys.exit(f"ERROR: --presets entry {idx} 'label' must be 1-40 chars after trim")
+        # Reject control chars and bidi controls
+        for ch in label:
+            cat = unicodedata.category(ch)
+            if cat[0] == "C":  # C0, C1, Cc, Cf, ...
+                sys.exit(f"ERROR: --presets entry {idx} 'label' contains control character")
+            # Unicode bidi override chars
+            if ch in ("\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"):
+                sys.exit(f"ERROR: --presets entry {idx} 'label' contains bidi control character")
+        
+        # Validate kind
+        kind = entry.get("kind")
+        if kind not in ("launch", "text"):
+            sys.exit(f"ERROR: --presets entry {idx} 'kind' must be 'launch' or 'text'")
+        
+        # Build compiled entry
+        compiled_entry = {"id": preset_id, "label": label, "kind": kind}
+        
+        if kind == "launch":
+            # Validate argv
+            argv = entry.get("argv")
+            if not isinstance(argv, list):
+                sys.exit(f"ERROR: --presets entry {idx} 'argv' must be an array")
+            if not (1 <= len(argv) <= 16):
+                sys.exit(f"ERROR: --presets entry {idx} 'argv' must have 1-16 elements")
+            
+            total_len = 0
+            validated_argv = []
+            for arg_idx, arg in enumerate(argv):
+                if not isinstance(arg, str):
+                    sys.exit(f"ERROR: --presets entry {idx} 'argv[{arg_idx}]' must be a string")
+                if not arg:
+                    sys.exit(f"ERROR: --presets entry {idx} 'argv[{arg_idx}]' must not be empty")
+                if len(arg) > 2048:
+                    sys.exit(f"ERROR: --presets entry {idx} 'argv[{arg_idx}]' too long (max 2048 chars)")
+                # Reject NUL and control chars
+                for ch in arg:
+                    if ord(ch) < 32 or ord(ch) == 127:
+                        sys.exit(f"ERROR: --presets entry {idx} 'argv[{arg_idx}]' contains control character")
+                total_len += len(arg)
+                validated_argv.append(arg)
+            
+            if total_len > 8192:
+                sys.exit(f"ERROR: --presets entry {idx} 'argv' total length exceeds 8192 chars")
+            
+            # Resolve argv[0] - either absolute path or bare executable via PATH
+            exe = validated_argv[0]
+            if os.path.isabs(exe):
+                resolved = exe
+            elif os.sep in exe or (os.altsep and os.altsep in exe):
+                sys.exit(f"ERROR: --presets entry {idx} 'argv[0]' relative paths not allowed: {exe!r}")
+            else:
+                resolved = shutil.which(exe)
+                if resolved is None:
+                    sys.exit(f"ERROR: --presets entry {idx} 'argv[0]' not found in PATH: {exe!r}")
+            
+            compiled_entry["argv"] = tuple(validated_argv)
+            compiled_entry["resolved_exe"] = resolved
+            
+            # Check for unknown keys
+            for key in entry:
+                if key not in ("id", "label", "kind", "argv"):
+                    sys.exit(f"ERROR: --presets entry {idx} unknown key: {key!r}")
+        
+        elif kind == "text":
+            # Validate text
+            text = entry.get("text")
+            if not isinstance(text, str):
+                sys.exit(f"ERROR: --presets entry {idx} 'text' must be a string")
+            if not (1 <= len(text) <= 512):
+                sys.exit(f"ERROR: --presets entry {idx} 'text' must be 1-512 chars")
+            # Reject control chars (including CR, LF, tab, NUL)
+            for ch in text:
+                if ord(ch) < 32 or ord(ch) == 127 or (128 <= ord(ch) < 160):
+                    sys.exit(f"ERROR: --presets entry {idx} 'text' contains control character")
+            
+            compiled_entry["text"] = text
+            
+            # Check for unknown keys
+            for key in entry:
+                if key not in ("id", "label", "kind", "text"):
+                    sys.exit(f"ERROR: --presets entry {idx} unknown key: {key!r}")
+        
+        compiled.append(compiled_entry)
+    
+    return compiled
+
+
+def _reject_nan_inf(val):
+    raise ValueError(f"NaN/Infinity not allowed: {val}")
+
+
+def _reject_duplicate_keys(pairs):
+    seen = set()
+    for key, _ in pairs:
+        if key in seen:
+            raise ValueError(f"Duplicate key: {key!r}")
+        seen.add(key)
+    return dict(pairs)
+
+
+# ==========================================================================
 # Presets - server-side macros. Small sleeps give the OS/app time to react.
 # ==========================================================================
 PRESET_DELAY = 0.12
 PRESET_LAUNCH_DELAY = 1.2  # extra settle time for a fresh terminal window
 
 
-async def run_preset(ctl: InputController, cfg: Config, preset_id: str):
+async def run_preset(ctl: InputController, cfg: Config, preset_id: str, state: State = None):
+    """Run a built-in preset macro. Custom presets are handled separately."""
     d = PRESET_DELAY
     if preset_id in ("start", "search"):
         ctl.tap_mod("win")
@@ -338,7 +538,33 @@ async def run_preset(ctl: InputController, cfg: Config, preset_id: str):
         raise ValueError(f"unknown preset id: {preset_id!r}")
 
 
-async def run_preset_safe(app: web.Application, preset_id: str):
+async def run_custom_preset(ctl: InputController, preset: dict):
+    """Execute one validated custom preset (launch or text)."""
+    import subprocess
+    
+    kind = preset["kind"]
+    if kind == "launch":
+        # Prepare clean environment: strip pocket-desktop secrets
+        env = os.environ.copy()
+        for secret_key in ("ACCESS_PIN", "NTFY_URL", "NOTIFY_CLICK_URL"):
+            env.pop(secret_key, None)
+        
+        # Launch with shell=False and the resolved argv
+        subprocess.Popen(
+            list(preset["argv"]),
+            shell=False,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    elif kind == "text":
+        # Type the fixed text exactly once, no Enter
+        ctl.text(preset["text"])
+
+
+async def run_preset_safe(app: web.Application, preset_id: str, origin_client: "ClientRecord" = None):
     """Fire-and-forget wrapper so a slow/broken preset never blocks the
     connection's receive loop or takes down the process.
 
@@ -347,16 +573,61 @@ async def run_preset_safe(app: web.Application, preset_id: str):
     would interleave their keystrokes and corrupt what gets typed/launched.
     Rather than queue the second one (which could fire a stale preset late),
     we just drop it - a double-tap becomes a no-op instead of corruption.
-    """
-    lock: asyncio.Lock = app["state"].preset_lock
+    
+    B4: now returns a result to the origin client via preset_result message."""
+    state: State = app["state"]
+    lock: asyncio.Lock = state.preset_lock
+    
     if lock.locked():
         log.debug("preset %r dropped: another preset is already running", preset_id)
+        if origin_client:
+            await safe_send_json(origin_client, {
+                "t": "preset_result",
+                "id": preset_id,
+                "ok": False,
+                "code": "busy",
+            })
         return
+    
     async with lock:
+        # Find the preset: check custom first, then built-ins
+        custom_presets = state.custom_presets or []
+        custom = next((p for p in custom_presets if p["id"] == preset_id), None)
+        
+        if custom is None and preset_id not in BUILTIN_PRESET_IDS:
+            # Unknown preset
+            if origin_client:
+                await safe_send_json(origin_client, {
+                    "t": "preset_result",
+                    "id": preset_id,
+                    "ok": False,
+                    "code": "not_found",
+                })
+            return
+        
         try:
-            await run_preset(app["ctl"], app["cfg"], preset_id)
+            if custom:
+                await run_custom_preset(app["ctl"], custom)
+            else:
+                await run_preset(app["ctl"], app["cfg"], preset_id, state)
+            
+            # Success
+            if origin_client:
+                await safe_send_json(origin_client, {
+                    "t": "preset_result",
+                    "id": preset_id,
+                    "ok": True,
+                })
         except Exception:
             log.exception("preset %r failed", preset_id)
+            # Fixed error response, no details
+            if origin_client:
+                await safe_send_json(origin_client, {
+                    "t": "preset_result",
+                    "id": preset_id,
+                    "ok": False,
+                    "code": "failed",
+                })
 
 
 # ==========================================================================
@@ -591,6 +862,10 @@ async def handle_auth(app: web.Application, client: ClientRecord, msg: dict):
         fails.pop(ip, None)
         client.authed = True
         await safe_send_json(client, {"t": "auth_ok"})
+        # B4: Send custom presets list after successful auth
+        if state.custom_presets:
+            items = [{"id": p["id"], "label": p["label"]} for p in state.custom_presets]
+            await safe_send_json(client, {"t": "presets", "items": items})
         if state.stream_info:
             await safe_send_json(client, state.stream_info)
         if state.last_frame:
@@ -662,9 +937,15 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
     elif t == "text":
         ctl.text(str(msg.get("text", "")))
     elif t == "preset":
-        # Run as a background task: presets contain sleeps and must not
-        # block this connection's receive loop.
-        asyncio.create_task(run_preset_safe(app, str(msg.get("id", ""))))
+        # B4: Run as a background task with strict validation and result reporting
+        preset_id = msg.get("id")
+        if not isinstance(preset_id, str):
+            await safe_send_json(client, {"t": "error", "msg": "preset id must be a string"})
+            return
+        if not (1 <= len(preset_id) <= 32):
+            await safe_send_json(client, {"t": "error", "msg": "preset id invalid length"})
+            return
+        asyncio.create_task(run_preset_safe(app, preset_id, origin_client=client))
     elif t == "q":
         update_stream_params(app, msg)
     elif t == "ping":
@@ -758,6 +1039,10 @@ async def ws_handler(request: web.Request):
         if cfg.pin:
             await safe_send_json(client, {"t": "auth_required"})
         if client.authed:
+            # B4: Send custom presets list when no PIN configured
+            if state.custom_presets:
+                items = [{"id": p["id"], "label": p["label"]} for p in state.custom_presets]
+                await safe_send_json(client, {"t": "presets", "items": items})
             if state.stream_info:
                 await safe_send_json(client, state.stream_info)
             if state.last_frame:
@@ -969,7 +1254,7 @@ async def on_cleanup(app: web.Application):
             await task
 
 
-def build_app(cfg: Config, ctl: InputController) -> web.Application:
+def build_app(cfg: Config, ctl: InputController, custom_presets: list = None) -> web.Application:
     app = web.Application()
     app["cfg"] = cfg
     app["ctl"] = ctl
@@ -979,7 +1264,9 @@ def build_app(cfg: Config, ctl: InputController) -> web.Application:
     # an object's attributes does not. app["cfg"]/app["ctl"]/app["web_dir"]
     # are set once here before startup and only ever read afterward, so they
     # stay as app keys.
-    app["state"] = State(cfg)
+    state = State(cfg)
+    state.custom_presets = custom_presets
+    app["state"] = state
 
     web_dir = Path(__file__).resolve().parent.parent / "web"
     app["web_dir"] = web_dir
@@ -1020,6 +1307,8 @@ def parse_args():
     p.add_argument("--notify-click", default=None, help="URL opened when the notification is tapped (default: env NOTIFY_CLICK_URL)")
     p.add_argument("--allow-host", action="append", default=None, metavar="NAME",
                    help="extra Host name accepted for browser /ws connections, e.g. a MagicDNS name; repeatable (default: env ALLOW_HOSTS, comma separated)")
+    p.add_argument("--presets", default=None, metavar="PATH",
+                   help="B4: load custom presets from JSON file (absolute path); requires --pin")
     return p.parse_args()
 
 
@@ -1077,6 +1366,10 @@ def main():
     pin = args.pin if args.pin is not None else os.environ.get("ACCESS_PIN")
     pin = pin or None  # normalize "" to None
 
+    # B4: Enforce PIN requirement when presets are enabled
+    if args.presets and not pin:
+        sys.exit("ERROR: --presets requires --pin or ACCESS_PIN to be set")
+
     ntfy = args.ntfy or os.environ.get("NTFY_URL") or None
     click = args.notify_click or os.environ.get("NOTIFY_CLICK_URL") or None
     if ntfy:
@@ -1084,6 +1377,21 @@ def main():
     if click:
         click = _http_url_or_exit(click, "--notify-click / NOTIFY_CLICK_URL")
     allow = args.allow_host if args.allow_host is not None else os.environ.get("ALLOW_HOSTS", "").split(",")
+
+    # B4: Load and validate presets before creating config
+    custom_presets = None
+    if args.presets:
+        # Reject if resolved path is under web/
+        preset_path = Path(args.presets).resolve()
+        web_dir = (Path(__file__).parent.parent / "web").resolve()
+        try:
+            preset_path.relative_to(web_dir)
+            sys.exit(f"ERROR: --presets file must not be under web/ directory: {preset_path}")
+        except ValueError:
+            pass  # Not under web/, good
+        
+        custom_presets = load_presets_file(str(preset_path))
+        log.info("presets: loaded %d custom preset(s)", len(custom_presets))
 
     cfg = Config(
         host=args.host,
@@ -1099,6 +1407,7 @@ def main():
         ntfy=ntfy,
         notify_click=click,
         allow_hosts=tuple(h.strip().lower() for h in allow if h.strip()),
+        presets_path=args.presets,
     )
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -1106,7 +1415,7 @@ def main():
         log.warning("pynput unavailable - input will be a no-op; video streaming still works")
 
     ctl = InputController()
-    app = build_app(cfg, ctl)
+    app = build_app(cfg, ctl, custom_presets)
 
     print_banner(cfg)
 

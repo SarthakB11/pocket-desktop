@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Phone notifications through ntfy: `POST /notify` on the server, `--ntfy` / `--notify-click` flags, see `docs/NOTIFICATIONS.md`.
 - Origin and Host check on `/ws`, with `--allow-host` / `ALLOW_HOSTS` for MagicDNS names.
 - `docs/ROADMAP.md`: product audit, touch UX research and planned work.
+- **Custom presets (B4)**: `--presets <path>` loads laptop-file-only launchers and text macros at startup. Launch presets execute with `shell=False` and stripped secrets; text presets type bounded single-line strings without Enter. Requires `--pin`. Phone receives only IDs and labels; cannot edit, parameterize or reorder. Dynamic preset strip with accessible status announcements.
 
 ### Changed
 
