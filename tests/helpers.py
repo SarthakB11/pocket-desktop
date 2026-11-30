@@ -36,7 +36,7 @@ class FakeController:
 
 def make_config(**overrides):
     base = dict(host="127.0.0.1", port=0, pin=None, quality=70, fps=15, width=1280,
-                monitor=1, chrome="chrome", terminal="wt", claude="claude")
+                monitor=1, chrome="chrome", terminal="wt", claude="claude", presets_path=None)
     base.update(overrides)
     return S.Config(**base)
 
