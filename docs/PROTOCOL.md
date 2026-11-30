@@ -28,6 +28,8 @@ Both `server/server.py` and `web/index.html` MUST implement this exactly. Do not
 {"t":"preset","id":"<preset id>"}                  // run a server macro (see PRESETS)
 {"t":"q","width":<int?>,"quality":<1..95?>,"fps":<1..30?>}   // adjust stream; any field optional. SHARED STREAM: when multiple clients are connected, a quality/fps/width change from one client changes the stream for all of them. The server does not maintain per-client streams.
 {"t":"ping"}
+{"t":"send_text","text":"<string>"}                // B7: single-line Unicode injection, no Enter (see B7 TEXT TRANSFER)
+{"t":"clipboard_get"}                              // B7: fetch laptop CF_UNICODETEXT snapshot (see B7 CLIPBOARD)
 ```
 
 ## Server → Client
@@ -40,6 +42,9 @@ Both `server/server.py` and `web/index.html` MUST implement this exactly. Do not
 {"t":"auth_fail"}        // then server closes
 {"t":"presets","items":[{"id":"<string>","label":"<string>"},...]}  // B4: custom preset list sent after auth (omitted when no --presets)
 {"t":"preset_result","id":"<string>","ok":<bool>,"code":"busy"|"not_found"|"failed"?}  // B4: unicast result for triggered preset (code present only when ok=false)
+{"t":"capabilities","items":["send_text"?,"clipboard_read"?]}  // B7: capabilities sent after auth (omitted if none)
+{"t":"send_text_result","ok":<bool>,"code":"rate_limited"|"busy"|"invalid_text"|"too_large"|"unsupported"|"failed"?}  // B7: unicast result (code present only when ok=false)
+{"t":"clipboard_result","ok":<bool>,"text":"<string>"?,"code":"disabled"|"rate_limited"|"busy"|"no_text"|"too_large"|"unsupported"|"failed"?}  // B7: unicast result (text present only when ok=true; code present only when ok=false)
 {"t":"pong"}
 {"t":"error","msg":"<string>"}
 ```
@@ -152,3 +157,105 @@ Settings come from the command line or environment only: `--ntfy` / `NTFY_URL` (
 `--notify-click` / `NOTIFY_CLICK_URL` (link opened on tap). Nothing in the request chooses the destination,
 click link or title. The ntfy URL is never printed or logged, and upstream responses are never returned
 to the caller. See `docs/NOTIFICATIONS.md`.
+
+
+## B7 TEXT TRANSFER
+
+**Available**: Windows only, advertised via `capabilities` as `send_text` after authentication.
+
+**Request**: `{"t":"send_text","text":"<string>"}`  
+**Result**: `{"t":"send_text_result","ok":<bool>,"code":"..."?}`
+
+**Validation rules** (server enforces strictly, rejects invalid requests):
+- Exact keys: `t` and `text` only (no extra fields).
+- `text` must be a JSON string (not null, number, etc.).
+- Strict UTF-8: no lone surrogates.
+- Length: 1 to 16,384 UTF-8 bytes.
+- No control characters: rejects NUL (0x00), TAB (0x09), CR (0x0D), LF (0x0A), DEL (0x7F), all C0 (0x01-0x1F) and C1 (0x80-0x9F) controls.
+- Preserves all accepted characters exactly (no trim, normalization, or whitespace collapse).
+
+**Behavior**:
+- Injects text into the focused Windows application via `SendInput` with `KEYEVENTF_UNICODE`.
+- **Never presses Enter** before, during, or after the injection.
+- Uses UTF-16LE encoding internally, preserving surrogate pairs and emoji.
+- Result `ok:true` means Windows accepted all input records, not that the target app displayed them.
+- Does not use the Windows clipboard (never clears, reads, writes, or restores it).
+
+**Rate limits**:
+- Per-client: 1 operation per second.
+- Global: at most 1 `send_text` or `clipboard_get` active across all clients.
+- Concurrent attempts receive `busy` or `rate_limited` immediately (no queue).
+
+**Error codes** (unicast, fixed strings, never reflect user data):
+- `rate_limited`: client sent <1s after last operation.
+- `busy`: global lock held by another operation.
+- `invalid_text`: validation failure (wrong keys, control char, empty, non-string).
+- `too_large`: exceeds 16 KiB UTF-8.
+- `unsupported`: non-Windows platform or pynput unavailable.
+- `failed`: Windows rejected input (e.g., UIPI boundary, target doesn't handle VK_PACKET).
+
+**Compatibility**:
+- Old client + new server: no `send_text` sent, feature remains hidden.
+- New client + old server: no `capabilities` message, transfer panel stays hidden.
+- Existing `{"t":"text",...}` (short keyboard typing) unchanged and unaffected.
+
+## B7 CLIPBOARD
+
+**Available**: Windows only when server started with `--clipboard-read` (requires `--pin`). Advertised via `capabilities` as `clipboard_read` after authentication.
+
+**Request**: `{"t":"clipboard_get"}` (exact key set: `t` only, no other fields).  
+**Result**: `{"t":"clipboard_result","ok":<bool>,"text":"<string>"?,"code":"..."?}`
+
+**Behavior**:
+- Reads one snapshot of `CF_UNICODETEXT` from the Windows clipboard.
+- **Read-only**: never opens, clears, writes, or restores the clipboard.
+- Bounded retry: attempts `OpenClipboard` up to 5 times over 250ms max if locked.
+- Runs in `asyncio.to_thread` so clipboard contention never blocks ping/pong or other clients.
+- Result `text` present only when `ok:true`.
+- Fetched text never logged, broadcast, or persisted.
+
+**Validation**:
+- Rejects if `CF_UNICODETEXT` unavailable (clipboard has image/file/no-Unicode-text).
+- Rejects if clipboard text exceeds 16,384 UTF-8 bytes (never truncates).
+- Preserves whitespace and line endings exactly as returned by Windows.
+
+**Rate limits**: same as `send_text` (per-client 1s, global lock).
+
+**Error codes**:
+- `disabled`: `--clipboard-read` not set (server rejects without touching clipboard).
+- `rate_limited`: <1s since last operation.
+- `busy`: global lock held.
+- `no_text`: clipboard has no `CF_UNICODETEXT` or is empty.
+- `too_large`: >16 KiB UTF-8.
+- `unsupported`: non-Windows or unavailable.
+- `failed`: Windows API error or unexpected exception.
+
+**Security**:
+- Requires both `--clipboard-read` flag AND `--pin` (startup fails without PIN).
+- Capability sent only after successful authentication.
+- One explicit user tap fetches one snapshot (no polling, watcher, automatic fetch, or sync).
+- Fetched text clears from phone DOM on panel close, disconnect, page hide, and 60s timeout.
+- Plain HTTP warning: PIN and clipboard text travel unencrypted on ordinary LANs. Tailscale encrypts the network path.
+
+**Compatibility**:
+- Old client + new server with `--clipboard-read`: no request sent, feature hidden.
+- New client + server without `--clipboard-read`: request receives `disabled`, button shows but fails gracefully.
+
+## B7 CONCURRENCY
+
+Both `send_text` and `clipboard_get` share:
+- **One global lock**: at most 1 B7 operation in flight server-wide.
+- **Per-client rate limit**: 1 operation per second.
+- **Unicast results**: only the requesting client receives the response.
+- **No queue**: rejected requests return immediately with an error code.
+
+Disconnect during operation discards the result (no delivery to other clients).
+
+## B7 BACKWARDS COMPATIBILITY
+
+Clients and servers from before B7 interoperate fully with B7-capable peers:
+- Old client ignores unknown `capabilities`, `send_text_result`, `clipboard_result` messages.
+- Old server never sends `capabilities`; new client hides B7 controls.
+- Existing mouse, keyboard, text, preset, stream, ping/pong, and authentication unchanged.
+- 64 KiB WebSocket `max_msg_size` unchanged.
+- Origin/Host rejection, PIN throttle, pre-auth message cap (20) unchanged.
