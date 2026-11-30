@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import helpers as H
+from tests import helpers as H
 
 S = H.S
 
