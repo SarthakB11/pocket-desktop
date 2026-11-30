@@ -21,10 +21,13 @@ import ipaddress
 import json
 import logging
 import os
+import re
+import shutil
 import socket
 import sys
 import threading
 import time
+import unicodedata
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -140,6 +143,7 @@ class Config:
     ntfy: Optional[str] = None          # full topic URL; acts as a password, never log it
     notify_click: Optional[str] = None  # tap-to-open link, from config only
     allow_hosts: tuple = ()             # extra Host names accepted for /ws browser connections
+    presets_path: Optional[str] = None  # B4: path to presets JSON file, None means no custom presets
 
 
 @dataclass(eq=False)
@@ -183,6 +187,7 @@ class State:
         self.notify_tokens = NOTIFY_BURST  # token bucket for /notify
         self.notify_stamp = time.monotonic()
         self.notify_tasks = set()
+        self.custom_presets = None    # B4: compiled custom presets list, None when --presets not used
 
 
 NOTIFY_BURST = 5          # token bucket: burst size, refilled at 1 token/s
@@ -285,6 +290,200 @@ class InputController:
         if not self.available or not s:
             return
         self.keyboard.type(s)
+
+
+# ==========================================================================
+# B4 Presets - Laptop-file configuration loader
+# ==========================================================================
+BUILTIN_PRESET_IDS = frozenset([
+    "start", "search", "file_explorer", "chrome", "terminal", "claude",
+    "switch", "task_view", "show_desktop", "close_window", "copy", "paste",
+])
+
+
+def load_presets_file(path: str) -> list:
+    """Load and strictly validate presets JSON at startup. Returns list of
+    compiled preset dicts. Exits with error on any validation failure."""
+    path_obj = Path(path)
+    
+    # Check it's a regular file
+    try:
+        stat = path_obj.stat()
+        if not path_obj.is_file():
+            sys.exit(f"ERROR: --presets path is not a regular file: {path}")
+    except FileNotFoundError:
+        sys.exit(f"ERROR: --presets file not found: {path}")
+    except OSError as e:
+        sys.exit(f"ERROR: cannot stat --presets file: {e}")
+    
+    # Enforce 64 KiB cap
+    if stat.st_size > 64 * 1024:
+        sys.exit(f"ERROR: --presets file too large: {stat.st_size} bytes (max 64 KiB)")
+    
+    # Read and decode as strict UTF-8
+    try:
+        raw = path_obj.read_bytes()
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        sys.exit(f"ERROR: --presets file is not valid UTF-8")
+    except OSError as e:
+        sys.exit(f"ERROR: cannot read --presets file: {e}")
+    
+    # Parse JSON with duplicate-key detection
+    try:
+        doc = json.loads(text, strict=True, parse_constant=_reject_nan_inf)
+        # Detect duplicate keys by re-parsing with object_pairs_hook
+        json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except ValueError as e:
+        sys.exit(f"ERROR: --presets file is not valid JSON: {e}")
+    
+    # Validate top-level structure
+    if not isinstance(doc, dict):
+        sys.exit("ERROR: --presets JSON root must be an object")
+    
+    version = doc.get("version")
+    if version != 1:
+        sys.exit(f"ERROR: --presets unsupported version: {version} (only version 1 is supported)")
+    
+    for key in doc:
+        if key not in ("version", "presets"):
+            sys.exit(f"ERROR: --presets unknown top-level key: {key!r}")
+    
+    presets_raw = doc.get("presets")
+    if not isinstance(presets_raw, list):
+        sys.exit("ERROR: --presets 'presets' field must be an array")
+    
+    # Validate count
+    if len(presets_raw) < 1:
+        sys.exit("ERROR: --presets must contain at least 1 preset")
+    if len(presets_raw) > 20:
+        sys.exit(f"ERROR: --presets too many presets: {len(presets_raw)} (max 20)")
+    
+    # Validate and compile each preset
+    seen_ids = set()
+    compiled = []
+    
+    for idx, entry in enumerate(presets_raw):
+        if not isinstance(entry, dict):
+            sys.exit(f"ERROR: --presets entry {idx} is not an object")
+        
+        # Validate id
+        preset_id = entry.get("id")
+        if not isinstance(preset_id, str):
+            sys.exit(f"ERROR: --presets entry {idx} 'id' must be a string")
+        if not re.match(r"^[a-z][a-z0-9_-]{0,31}$", preset_id):
+            sys.exit(f"ERROR: --presets entry {idx} 'id' invalid: {preset_id!r}")
+        if preset_id in seen_ids:
+            sys.exit(f"ERROR: --presets duplicate id: {preset_id!r}")
+        if preset_id in BUILTIN_PRESET_IDS:
+            sys.exit(f"ERROR: --presets id collides with built-in: {preset_id!r}")
+        seen_ids.add(preset_id)
+        
+        # Validate label
+        label = entry.get("label")
+        if not isinstance(label, str):
+            sys.exit(f"ERROR: --presets entry {idx} 'label' must be a string")
+        label = label.strip()
+        if not (1 <= len(label) <= 40):
+            sys.exit(f"ERROR: --presets entry {idx} 'label' must be 1-40 chars after trim")
+        # Reject control chars and bidi controls
+        for ch in label:
+            cat = unicodedata.category(ch)
+            if cat[0] == "C":  # C0, C1, Cc, Cf, ...
+                sys.exit(f"ERROR: --presets entry {idx} 'label' contains control character")
+            # Unicode bidi override chars
+            if ch in ("\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"):
+                sys.exit(f"ERROR: --presets entry {idx} 'label' contains bidi control character")
+        
+        # Validate kind
+        kind = entry.get("kind")
+        if kind not in ("launch", "text"):
+            sys.exit(f"ERROR: --presets entry {idx} 'kind' must be 'launch' or 'text'")
+        
+        # Build compiled entry
+        compiled_entry = {"id": preset_id, "label": label, "kind": kind}
+        
+        if kind == "launch":
+            # Validate argv
+            argv = entry.get("argv")
+            if not isinstance(argv, list):
+                sys.exit(f"ERROR: --presets entry {idx} 'argv' must be an array")
+            if not (1 <= len(argv) <= 16):
+                sys.exit(f"ERROR: --presets entry {idx} 'argv' must have 1-16 elements")
+            
+            total_len = 0
+            validated_argv = []
+            for arg_idx, arg in enumerate(argv):
+                if not isinstance(arg, str):
+                    sys.exit(f"ERROR: --presets entry {idx} 'argv[{arg_idx}]' must be a string")
+                if not arg:
+                    sys.exit(f"ERROR: --presets entry {idx} 'argv[{arg_idx}]' must not be empty")
+                if len(arg) > 2048:
+                    sys.exit(f"ERROR: --presets entry {idx} 'argv[{arg_idx}]' too long (max 2048 chars)")
+                # Reject NUL and control chars
+                for ch in arg:
+                    if ord(ch) < 32 or ord(ch) == 127:
+                        sys.exit(f"ERROR: --presets entry {idx} 'argv[{arg_idx}]' contains control character")
+                total_len += len(arg)
+                validated_argv.append(arg)
+            
+            if total_len > 8192:
+                sys.exit(f"ERROR: --presets entry {idx} 'argv' total length exceeds 8192 chars")
+            
+            # Resolve argv[0] - either absolute path or bare executable via PATH
+            exe = validated_argv[0]
+            if os.path.isabs(exe):
+                resolved = exe
+            elif os.sep in exe or (os.altsep and os.altsep in exe):
+                sys.exit(f"ERROR: --presets entry {idx} 'argv[0]' relative paths not allowed: {exe!r}")
+            else:
+                resolved = shutil.which(exe)
+                if resolved is None:
+                    sys.exit(f"ERROR: --presets entry {idx} 'argv[0]' not found in PATH: {exe!r}")
+            
+            compiled_entry["argv"] = tuple(validated_argv)
+            compiled_entry["resolved_exe"] = resolved
+            
+            # Check for unknown keys
+            for key in entry:
+                if key not in ("id", "label", "kind", "argv"):
+                    sys.exit(f"ERROR: --presets entry {idx} unknown key: {key!r}")
+        
+        elif kind == "text":
+            # Validate text
+            text = entry.get("text")
+            if not isinstance(text, str):
+                sys.exit(f"ERROR: --presets entry {idx} 'text' must be a string")
+            if not (1 <= len(text) <= 512):
+                sys.exit(f"ERROR: --presets entry {idx} 'text' must be 1-512 chars")
+            # Reject control chars (including CR, LF, tab, NUL)
+            for ch in text:
+                if ord(ch) < 32 or ord(ch) == 127 or (128 <= ord(ch) < 160):
+                    sys.exit(f"ERROR: --presets entry {idx} 'text' contains control character")
+            
+            compiled_entry["text"] = text
+            
+            # Check for unknown keys
+            for key in entry:
+                if key not in ("id", "label", "kind", "text"):
+                    sys.exit(f"ERROR: --presets entry {idx} unknown key: {key!r}")
+        
+        compiled.append(compiled_entry)
+    
+    return compiled
+
+
+def _reject_nan_inf(val):
+    raise ValueError(f"NaN/Infinity not allowed: {val}")
+
+
+def _reject_duplicate_keys(pairs):
+    seen = set()
+    for key, _ in pairs:
+        if key in seen:
+            raise ValueError(f"Duplicate key: {key!r}")
+        seen.add(key)
+    return dict(pairs)
 
 
 # ==========================================================================
