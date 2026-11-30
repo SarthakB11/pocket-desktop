@@ -35,7 +35,14 @@ JDK 17+ and the Android SDK; build it with `gradle -p android assembleDebug`.
 
 ## Testing
 
-There is no automated suite. Check changes by hand:
+A small automated suite covers the server, the notify wrappers and the client's structure (no browser).
+Run it from the repo root:
+
+```
+python -m unittest discover -s tests -t .
+```
+
+It cannot prove touch, keyboard, rotation or Windows behavior, so also check changes by hand:
 
 1. Open the client in a desktop browser: stream connects, input works, presets fire.
 2. Repeat on a real phone (same Wi-Fi or Tailscale). Touch gestures, the soft keyboard and rotation

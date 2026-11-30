@@ -55,6 +55,37 @@ For Claude Code, add a `Stop` hook in `~/.claude/settings.json`:
 
 Check the hook format against your Claude Code version. Hooks run on the laptop, so `127.0.0.1` is correct.
 
+## Command-finished wrapper
+
+`tools/pd-notify` (POSIX shell) and `tools/pd-notify.cmd` (Windows) run a command, keep its exit code,
+and send one notification when it ends:
+
+```
+tools/pd-notify make build
+PD_LABEL=nightly tools/pd-notify ./train.sh
+```
+
+The message holds only the status, exit code, duration and the optional `PD_LABEL` (40 characters at most),
+for example `nightly: Done: exit 0 in 12m 3s`. It never contains the command line, paths, environment
+values or output. If the notification cannot be sent, the wrapped command's exit code is unchanged.
+The wrapper needs `curl` (`curl.exe` ships with current Windows) and gives up after 5 seconds.
+
+Where it sends:
+
+- `NTFY_URL` set: it posts straight to that URL. The URL is passed to curl on stdin, so it does not show in
+  the process list, and the wrapper never prints it. Use this from WSL.
+- `NTFY_URL` not set: it posts to this server's `/notify` at `127.0.0.1` (port from `PD_PORT`, default 8765).
+  The server must be running with `--ntfy`.
+
+WSL note: in WSL2's default NAT mode, `127.0.0.1` inside WSL is WSL itself, not the Windows host where the
+server runs, so the `/notify` path does not reach it, and `/notify` stays loopback-only on purpose. From WSL
+set `NTFY_URL` in your shell environment (treat it like a password). With WSL mirrored networking, or in a
+native Windows shell, the `/notify` path works.
+
+Ctrl+C: the POSIX wrapper stays alive while the command is interrupted, then sends the notification with the
+command's exit code (130 for SIGINT). In `cmd.exe`, Ctrl+C on a batch file asks "Terminate batch job (Y/N)?";
+answering yes ends the wrapper before it can notify.
+
 ## iOS
 
 The simplest path on iOS is the public `ntfy.sh` server: the app receives pushes through Apple's
