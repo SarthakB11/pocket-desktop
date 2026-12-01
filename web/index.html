@@ -998,6 +998,8 @@
           <button class="dockbtn" id="dkTerm" aria-label="Terminal view" aria-pressed="false" disabled>Term</button>
           <button class="dockbtn" id="dkTermSave" aria-label="Save terminal view">Save</button>
           <button class="dockbtn" id="dkTermClear" aria-label="Clear terminal view" disabled>Clr</button>
+          <button class="dockbtn" id="dkFollow" aria-label="Follow changes" aria-pressed="false">Fol</button>
+          <button class="dockbtn" id="dkJump" aria-label="Jump to latest">Jmp</button>
           <button class="dockbtn" id="dkMode" aria-label="Touch mode: click or pan" aria-pressed="false">Click</button>
           <button class="dockbtn" id="dkBars" aria-label="Show or hide bars" aria-pressed="false">&#9974;</button>
           <button class="dockbtn" id="dkLowPower" aria-label="Low-power mode" aria-pressed="false">&#128267;</button>
@@ -1328,6 +1330,7 @@
             setStatus("connected");
           };
           ws.onclose = function () {
+            fcRelease();
             logTailReset(true);
             stopWatchdog();
             clearMods();
@@ -1513,6 +1516,7 @@
               startWatchdog(); // only sent to authenticated clients
               streamInfo = msg;
               layoutCanvas();
+              fcReset();
               tvOnSourceChange(); // revalidate a saved terminal rect against the (possibly new) source size
               if (!infoSeen) {
                 infoSeen = true;
@@ -1629,6 +1633,7 @@
             }
           }
           ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          if (followOn) followSample(bitmap);
           if (
             viewScale > VIEW_MIN_SCALE &&
             performance.now() - lastMiniDraw > 250
@@ -3657,6 +3662,217 @@
             installBanner.classList.add("hidden");
           }
         }
+
+        /* =========================================================================
+         * B5: client-local follow mode (opt-in, off by default)
+         *
+         * While zoomed, the already-decoded frame is downscaled to 96x54 and
+         * compared (luma, 16x9 cells) with the previous sample, at most 4 Hz.
+         * When changed cells leave the central band of the visible area, the
+         * view recenters through viewCenterOn only. No OCR, no caret, no server
+         * work, no extra traffic. Manual input pauses it for FC_HOLD_MS.
+         * shortcut: coarse cells and fixed thresholds, tune on a real device.
+         * ========================================================================= */
+        /* FC-PURE-BEGIN */
+        var FC_W = 96,
+          FC_H = 54,
+          FC_CX = 16,
+          FC_CY = 9;
+        var FC_MIN_MS = 250, // analysis at most 4 Hz
+          FC_MOVE_MIN_MS = 500, // at most 2 moves per second
+          FC_HOLD_MS = 4000,
+          FC_SETTLE_MS = 500;
+        var FC_CELL_THR = 12, // mean abs luma delta per cell
+          FC_SCENE_FRAC = 0.4, // more changed than this is a scene change
+          FC_BAND = 0.6; // central share of the view where change is fine
+        function fcGate(now, last) {
+          return now - last >= FC_MIN_MS;
+        }
+        function fcLuma(d, out) {
+          for (var i = 0, j = 0; i < out.length; i++, j += 4)
+            out[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
+        }
+        /* Returns null (nothing usable), {scene:true}, or a normalized bbox. */
+        function fcDiff(prev, cur, skip, clip) {
+          var cw = FC_W / FC_CX,
+            ch = FC_H / FC_CY;
+          var scanned = 0,
+            changed = 0,
+            x0 = FC_CX,
+            y0 = FC_CY,
+            x1 = -1,
+            y1 = -1;
+          for (var cy = 0; cy < FC_CY; cy++) {
+            for (var cx = 0; cx < FC_CX; cx++) {
+              if (clip) {
+                var mx = (cx + 0.5) / FC_CX,
+                  my = (cy + 0.5) / FC_CY;
+                if (mx < clip.x || mx > clip.x + clip.w || my < clip.y || my > clip.y + clip.h)
+                  continue;
+              }
+              scanned++;
+              var sum = 0;
+              for (var y = cy * ch; y < (cy + 1) * ch; y++)
+                for (var x = cx * cw; x < (cx + 1) * cw; x++) {
+                  var k = y * FC_W + x,
+                    dd = cur[k] - prev[k];
+                  sum += dd < 0 ? -dd : dd;
+                }
+              if (sum / (cw * ch) <= FC_CELL_THR) continue;
+              changed++;
+              if (skip && skip.cx === cx && skip.cy === cy) continue;
+              if (cx < x0) x0 = cx;
+              if (cx > x1) x1 = cx;
+              if (cy < y0) y0 = cy;
+              if (cy > y1) y1 = cy;
+            }
+          }
+          if (!scanned || !changed) return null;
+          if (changed / scanned > FC_SCENE_FRAC) return { scene: true };
+          if (x1 < 0) return null;
+          return { x0: x0 / FC_CX, y0: y0 / FC_CY, x1: (x1 + 1) / FC_CX, y1: (y1 + 1) / FC_CY };
+        }
+        /* Minimal shift (in source space) that brings [lo,hi] inside the band. */
+        function fcAxis(lo, hi, vlo, vhi) {
+          var m = ((vhi - vlo) * (1 - FC_BAND)) / 2,
+            blo = vlo + m,
+            bhi = vhi - m;
+          if (hi - lo > bhi - blo) return (lo + hi) / 2 - (vlo + vhi) / 2;
+          if (lo < blo) return lo - blo;
+          if (hi > bhi) return hi - bhi;
+          return 0;
+        }
+        /* Returns {nx,ny} to center on, or null. st: {lastManual,lastMove,down}. */
+        function fcDecide(bb, vis, now, st, clip) {
+          if (!bb || !vis) return null;
+          if (st.down || now - st.lastManual < FC_HOLD_MS || now - st.lastMove < FC_MOVE_MIN_MS)
+            return null;
+          var dx = fcAxis(bb.x0, bb.x1, vis.x, vis.x + vis.w),
+            dy = fcAxis(bb.y0, bb.y1, vis.y, vis.y + vis.h);
+          if (!dx && !dy) return null;
+          var nx = vis.x + vis.w / 2 + dx,
+            ny = vis.y + vis.h / 2 + dy;
+          if (clip) {
+            nx = Math.min(clip.x + clip.w, Math.max(clip.x, nx));
+            ny = Math.min(clip.y + clip.h, Math.max(clip.y, ny));
+          }
+          return { nx: nx, ny: ny };
+        }
+        /* FC-PURE-END */
+
+        var FOLLOW_KEY = "mla_follow";
+        var followOn = false;
+        var followCanvas = null,
+          followCtx = null,
+          fcPrev = null,
+          fcCur = null;
+        var fcLast = -1e9,
+          fcSettleUntil = 0,
+          fcWasTerm = false;
+        var fcState = { lastManual: -1e9, lastMove: -1e9, down: false };
+        var dkFollowBtn = document.getElementById("dkFollow");
+        var dkJumpBtn = document.getElementById("dkJump");
+
+        function fcReset() {
+          fcPrev = null;
+          fcSettleUntil = performance.now() + FC_SETTLE_MS;
+        }
+        /* Drop every buffer and the small canvas (disable, disconnect). */
+        function fcRelease() {
+          fcPrev = null;
+          fcCur = null;
+          followCanvas = null;
+          followCtx = null;
+        }
+        function fcManual() {
+          fcState.lastManual = performance.now();
+        }
+        document.addEventListener("pointerdown", function () { fcState.down = true; fcManual(); }, true);
+        ["pointerup", "pointercancel"].forEach(function (n) {
+          document.addEventListener(n, function () { fcState.down = false; fcManual(); }, true);
+        });
+        ["touchstart", "touchmove", "touchend", "wheel"].forEach(function (n) {
+          document.addEventListener(n, fcManual, { capture: true, passive: true });
+        });
+
+        function followSet(on) {
+          followOn = !!on;
+          try {
+            localStorage.setItem(FOLLOW_KEY, followOn ? "1" : "0");
+          } catch (e) {}
+          dkFollowBtn.setAttribute("aria-pressed", followOn ? "true" : "false");
+          fcWasTerm = terminalActive;
+          if (followOn) fcReset();
+          else fcRelease();
+          tvAnnounce(on ? "Follow on" : "Follow off");
+        }
+
+        function followSample(bitmap) {
+          if (!followOn) return;
+          var now = performance.now();
+          if (fcWasTerm && !terminalActive) {
+            followSet(false); // leaving terminal view ends follow
+            return;
+          }
+          fcWasTerm = terminalActive;
+          if (document.hidden || viewScale <= VIEW_MIN_SCALE) {
+            fcPrev = null;
+            return;
+          }
+          if (!fcGate(now, lowPowerActive ? fcLast + 750 : fcLast)) return;
+          fcLast = now;
+          if (!followCtx) {
+            followCanvas = document.createElement("canvas");
+            followCanvas.width = FC_W;
+            followCanvas.height = FC_H;
+            followCtx = followCanvas.getContext("2d", { willReadFrequently: true });
+          }
+          followCtx.drawImage(bitmap, 0, 0, FC_W, FC_H);
+          var cur = fcCur || new Uint8Array(FC_W * FC_H);
+          fcLuma(followCtx.getImageData(0, 0, FC_W, FC_H).data, cur);
+          var prev = fcPrev;
+          fcPrev = cur;
+          fcCur = prev;
+          if (!prev || now < fcSettleUntil) return;
+          var clip = terminalActive && terminalRect ? terminalRect : null;
+          var skip = {
+            cx: Math.min(FC_CX - 1, Math.max(0, Math.floor(lastPointerNorm.x * FC_CX))),
+            cy: Math.min(FC_CY - 1, Math.max(0, Math.floor(lastPointerNorm.y * FC_CY))),
+          };
+          var bb = fcDiff(prev, cur, skip, clip);
+          if (!bb || bb.scene) return;
+          var st = {
+            lastManual: fcState.lastManual,
+            lastMove: fcState.lastMove,
+            down: fcState.down || !!edgeRaf,
+          };
+          var t = fcDecide(bb, tvVisibleRect(), now, st, clip);
+          if (!t) return;
+          fcState.lastMove = now;
+          viewCenterOn(t.nx, t.ny);
+        }
+
+        /* One-tap fallback: bottom-left of the terminal view (or the desktop). */
+        function followJump() {
+          if (viewScale <= VIEW_MIN_SCALE) {
+            tvAnnounce("Zoom in to jump to latest");
+            return;
+          }
+          var r = terminalActive && terminalRect ? terminalRect : { x: 0, y: 0, w: 1, h: 1 };
+          var vis = tvVisibleRect();
+          if (!vis) return;
+          fcState.lastMove = performance.now();
+          viewCenterOn(r.x + vis.w / 2, r.y + r.h - vis.h / 2);
+          tvAnnounce("Jumped to latest");
+        }
+
+        dkFollowBtn.addEventListener("click", function () {
+          followSet(!followOn);
+        });
+        dkJumpBtn.addEventListener("click", followJump);
+        try {
+          if (localStorage.getItem(FOLLOW_KEY) === "1") followSet(true);
+        } catch (e) {}
 
         /* =========================================================================
          * B2: client-local terminal viewport
