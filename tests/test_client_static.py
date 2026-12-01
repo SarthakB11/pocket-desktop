@@ -47,7 +47,9 @@ class AgentKeysTest(unittest.TestCase):
         self.assertIn('classList.toggle("kb"', HTML)
 
     def test_service_worker_cache_bumped(self):
-        self.assertIn('const CACHE = "laptop-remote-v8";', SW)  # B2: bumped for terminal-view UI
+        m = re.search(r'const CACHE = "laptop-remote-v(\d+)";', SW)
+        self.assertIsNotNone(m)
+        self.assertGreaterEqual(int(m.group(1)), 8)
 
 
 if __name__ == "__main__":

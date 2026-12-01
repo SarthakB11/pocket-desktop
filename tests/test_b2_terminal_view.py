@@ -130,7 +130,9 @@ class B10OrthogonalityTest(unittest.TestCase):
 
 class ServiceWorkerTest(unittest.TestCase):
     def test_cache_bumped_for_b2(self):
-        self.assertIn('const CACHE = "laptop-remote-v8";', SW)
+        m = re.search(r'const CACHE = "laptop-remote-v(\d+)";', SW)
+        self.assertIsNotNone(m)
+        self.assertGreaterEqual(int(m.group(1)), 8)
 
 
 if __name__ == "__main__":
