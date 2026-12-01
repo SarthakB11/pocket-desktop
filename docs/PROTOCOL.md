@@ -259,3 +259,41 @@ Clients and servers from before B7 interoperate fully with B7-capable peers:
 - Existing mouse, keyboard, text, preset, stream, ping/pong, and authentication unchanged.
 - 64 KiB WebSocket `max_msg_size` unchanged.
 - Origin/Host rejection, PIN throttle, pre-auth message cap (20) unchanged.
+
+## B9 Log tail (opt-in, manual snapshot)
+
+Enabled only when the server starts with `--log-tail-config PATH` (which requires a PIN). The
+config maps opaque IDs to exact local regular files; the phone never supplies a path.
+
+After authentication the server sends the catalog to that client (presence of this message is the
+capability signal; old clients ignore it and new clients hide the card until it arrives):
+
+```
+{"t":"log_tail_catalog","items":[{"id":"solver","label":"Solver"}]}
+```
+
+Client request, exact keys only, `lines` an integer 1..200 (not a boolean):
+
+```
+{"t":"log_tail_get","id":"solver","lines":80}
+```
+
+Result, sent only to the requesting socket (never broadcast):
+
+```
+{"t":"log_tail_result","ok":true,"id":"solver","text":"...","lines":37,"clipped":false}
+{"t":"log_tail_result","ok":false,"code":"invalid_request"}
+```
+
+Failure codes are fixed: `invalid_request`, `not_found`, `rate_limited`, `busy`, `not_text`,
+`read_failed`. No path, OS error or exception text is ever sent.
+
+Limits: at most 8 configured entries, 200 lines, 64 KiB scanned from the end of the file, 8 KiB
+returned, one request per client per second, one read at a time server-wide.
+
+Semantics: each request reopens the configured canonical path and checks it is still the same
+regular file (no link, same identity), so the next tap follows rename-and-recreate rotation and
+truncation. The snapshot is best effort, not a lossless tail. Text must be UTF-8 without NUL;
+control and bidi characters are returned as visible escapes (`\x1b`, `\u202e`). There is no
+watcher, polling, cache or subscription. Without the flag, no catalog is sent and `log_tail_get`
+is an unknown message type.
