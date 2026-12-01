@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import sys
 import threading
 import time
@@ -155,6 +156,7 @@ class ClientRecord:
     peer: str = "?"
     preauth_count: int = 0  # pre-auth message counter, see FIX S5
     last_b7_operation: float = 0.0  # B7: timestamp of last send_text or clipboard_get for rate limit
+    last_log_tail: float = 0.0      # B9: timestamp of last log_tail_get for rate limit
 
 
 class State:
@@ -191,6 +193,8 @@ class State:
         self.notify_tasks = set()
         self.custom_presets = None    # B4: compiled custom presets list, None when --presets not used
         self.clipboard_transfer_lock = asyncio.Lock()  # B7: global lock for send_text and clipboard_get
+        self.log_tail = None          # B9: {id: {"label", "path"}} from startup config, None when disabled
+        self.log_tail_lock = asyncio.Lock()  # B9: one log read at a time, globally
 
 
 NOTIFY_BURST = 5          # token bucket: burst size, refilled at 1 token/s
@@ -1114,6 +1118,224 @@ async def handle_clipboard_get(app: web.Application, client: ClientRecord, msg: 
 
 
 # ==========================================================================
+# B9-Lite log tail - operator-allowlisted files, manual bounded snapshots
+# ==========================================================================
+LOG_TAIL_MAX_ENTRIES = 8
+LOG_TAIL_MAX_LINES = 200
+LOG_TAIL_MAX_SCAN = 64 * 1024
+LOG_TAIL_MAX_OUT = 8 * 1024
+LOG_TAIL_MAX_CONFIG = 64 * 1024
+_BIDI = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c")
+
+
+def _log_tail_label_ok(label: str) -> bool:
+    return all(unicodedata.category(c)[0] != "C" and c not in _BIDI for c in label)
+
+
+def load_log_tail_config(path: str) -> dict:
+    """Strictly load the startup-only log allowlist. Returns {id: {label, path}}
+    with canonical absolute paths. Exits on any problem; messages name the
+    entry id at most, never a path."""
+    try:
+        cfg_path = Path(path)
+        st = cfg_path.stat()
+        if not cfg_path.is_file():
+            sys.exit("ERROR: --log-tail-config is not a regular file")
+        if st.st_size > LOG_TAIL_MAX_CONFIG:
+            sys.exit("ERROR: --log-tail-config too large (max 64 KiB)")
+        text = cfg_path.read_bytes().decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        sys.exit("ERROR: --log-tail-config is not valid UTF-8")
+    except OSError:
+        sys.exit("ERROR: cannot read --log-tail-config")
+    try:
+        doc = json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_nan_inf)
+    except ValueError:
+        sys.exit("ERROR: --log-tail-config is not valid JSON")
+    if not isinstance(doc, dict) or set(doc) != {"version", "logs"} or doc["version"] != 1:
+        sys.exit("ERROR: --log-tail-config must be an object with version 1 and logs")
+    logs = doc["logs"]
+    if not isinstance(logs, list) or not (1 <= len(logs) <= LOG_TAIL_MAX_ENTRIES):
+        sys.exit("ERROR: --log-tail-config logs must have 1-8 entries")
+    web_dir = os.path.realpath(Path(__file__).resolve().parent.parent / "web")
+    out = {}
+    for idx, e in enumerate(logs):
+        if not isinstance(e, dict) or set(e) != {"id", "label", "path"}:
+            sys.exit(f"ERROR: --log-tail-config entry {idx} must have exactly id, label, path")
+        lid, label, raw = e["id"], e["label"], e["path"]
+        if not isinstance(lid, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", lid):
+            sys.exit(f"ERROR: --log-tail-config entry {idx} id invalid")
+        if lid in out:
+            sys.exit(f"ERROR: --log-tail-config duplicate id {lid}")
+        if not isinstance(label, str) or not (1 <= len(label.strip()) <= 40) or not _log_tail_label_ok(label.strip()):
+            sys.exit(f"ERROR: --log-tail-config {lid}: label invalid")
+        fail = f"ERROR: --log-tail-config {lid}: path rejected"
+        if not isinstance(raw, str) or not raw or "\x00" in raw or not os.path.isabs(raw):
+            sys.exit(fail)
+        norm = raw.replace("\\", "/")
+        if norm.startswith("//") or ".." in norm.split("/"):
+            sys.exit(fail)
+        try:
+            lst = os.lstat(raw)  # final component must itself be a regular file (no symlink)
+            if not stat.S_ISREG(lst.st_mode):
+                sys.exit(fail)
+            if getattr(lst, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+                sys.exit(fail)
+            canon = os.path.realpath(raw)
+        except OSError:
+            sys.exit(fail)
+        if os.path.normcase(canon) != os.path.normcase(os.path.abspath(raw)):
+            sys.exit(fail)  # a parent link/junction redirects it; require the exact spelling
+        try:
+            if os.path.commonpath([os.path.normcase(canon), os.path.normcase(web_dir)]) == os.path.normcase(web_dir):
+                sys.exit(fail)
+        except ValueError:
+            pass  # different drives: cannot be under web/
+        out[lid] = {"label": label.strip(), "path": canon}
+    cfg_real = os.path.realpath(path)
+    try:
+        if os.path.commonpath([os.path.normcase(cfg_real), os.path.normcase(web_dir)]) == os.path.normcase(web_dir):
+            sys.exit("ERROR: --log-tail-config must not be under web/")
+    except ValueError:
+        pass
+    return out
+
+
+def _open_log_safely(canon: str) -> int:
+    """Open the canonical path read-only; raise OSError unless the path still
+    is that exact regular file (no link, same identity before and after open)."""
+    lst = os.lstat(canon)
+    if not stat.S_ISREG(lst.st_mode):
+        raise OSError("not regular")
+    if getattr(lst, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        raise OSError("reparse")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(canon, flags)
+    try:
+        st1 = os.fstat(fd)
+        if not stat.S_ISREG(st1.st_mode) or not st1.st_ino:
+            raise OSError("identity")
+        if os.path.normcase(os.path.realpath(canon)) != os.path.normcase(canon):
+            raise OSError("moved")
+        st2 = os.lstat(canon)
+        if not stat.S_ISREG(st2.st_mode) or not os.path.samestat(st1, st2):
+            raise OSError("swapped")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _render_log_tail(data: bytes, nlines: int, from_start: bool):
+    """Bytes -> (code, text, shown_lines, clipped). UTF-8 only, controls escaped."""
+    clipped = False
+    if b"\x00" in data:
+        return ("not_text", "", 0, False)
+    if not from_start:
+        i = data.find(b"\n")
+        if i >= 0:
+            data = data[i + 1:]
+        else:
+            clipped = True
+            k = 0
+            while k < 3 and k < len(data) and 0x80 <= data[k] <= 0xBF:
+                k += 1
+            data = data[k:]
+    try:
+        text = data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return ("not_text", "", 0, False)
+    text = text.replace("\r\n", "\n")
+    if text.endswith("\n"):
+        text = text[:-1]
+    lines = text.split("\n") if text else []
+    lines = lines[-nlines:]
+
+    def esc(ch):
+        if ch == "\t":
+            return ch
+        o = ord(ch)
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs") or ch in _BIDI:
+            return "\\x%02x" % o if o < 256 else "\\u%04x" % o
+        return ch
+
+    lines = ["".join(esc(c) for c in ln) for ln in lines]
+    while len(lines) > 1 and len("\n".join(lines).encode("utf-8")) > LOG_TAIL_MAX_OUT:
+        lines.pop(0)
+        clipped = True
+    out = "\n".join(lines)
+    raw = out.encode("utf-8")
+    if len(raw) > LOG_TAIL_MAX_OUT:
+        out = raw[-LOG_TAIL_MAX_OUT:].decode("utf-8", errors="ignore")
+        clipped = True
+    return ("ok", out, len(lines), clipped)
+
+
+def _read_log_tail(canon: str, nlines: int):
+    """Blocking bounded read (run via asyncio.to_thread). Fixed failure codes only."""
+    try:
+        fd = _open_log_safely(canon)
+    except OSError:
+        return ("read_failed", "", 0, False)
+    try:
+        size = os.fstat(fd).st_size
+        start = max(0, size - LOG_TAIL_MAX_SCAN)
+        os.lseek(fd, start, os.SEEK_SET)
+        chunks, got = [], 0
+        while got < LOG_TAIL_MAX_SCAN:
+            b = os.read(fd, LOG_TAIL_MAX_SCAN - got)
+            if not b:
+                break
+            chunks.append(b)
+            got += len(b)
+    except OSError:
+        return ("read_failed", "", 0, False)
+    finally:
+        os.close(fd)
+    return _render_log_tail(b"".join(chunks), nlines, start == 0)
+
+
+async def send_log_tail_catalog(app: web.Application, client: ClientRecord):
+    table = app["state"].log_tail
+    if table:
+        items = [{"id": k, "label": v["label"]} for k, v in table.items()]
+        await safe_send_json(client, {"t": "log_tail_catalog", "items": items})
+
+
+async def handle_log_tail_get(app: web.Application, client: ClientRecord, msg: dict):
+    """Unicast only: never use broadcast_json here."""
+    state: State = app["state"]
+
+    async def fail(code):
+        await safe_send_json(client, {"t": "log_tail_result", "ok": False, "code": code})
+
+    lid, n = msg.get("id"), msg.get("lines")
+    if (set(msg) != {"t", "id", "lines"} or not isinstance(lid, str)
+            or type(n) is not int or not (1 <= n <= LOG_TAIL_MAX_LINES)
+            or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", lid)):
+        return await fail("invalid_request")
+    entry = state.log_tail.get(lid)
+    if entry is None:
+        return await fail("not_found")
+    now = time.monotonic()
+    if now - client.last_log_tail < 1.0:
+        return await fail("rate_limited")
+    if state.log_tail_lock.locked():
+        return await fail("busy")
+    async with state.log_tail_lock:
+        client.last_log_tail = now
+        try:
+            code, text, shown, clipped = await asyncio.to_thread(_read_log_tail, entry["path"], n)
+        except Exception:
+            code, text, shown, clipped = "read_failed", "", 0, False
+    if code != "ok":
+        return await fail(code)
+    await safe_send_json(client, {"t": "log_tail_result", "ok": True, "id": lid,
+                                  "text": text, "lines": shown, "clipped": clipped})
+
+
+# ==========================================================================
 # Stream parameter updates ({"t":"q", ...})
 # ==========================================================================
 def update_stream_params(app: web.Application, msg: dict):
@@ -1174,6 +1396,7 @@ async def handle_auth(app: web.Application, client: ClientRecord, msg: dict):
         await safe_send_json(client, {"t": "auth_ok"})
         # B7: Send capabilities after successful auth
         await send_b7_capabilities(app, client)
+        await send_log_tail_catalog(app, client)  # B9
         # B4: Send custom presets list after successful auth
         if state.custom_presets:
             items = [{"id": p["id"], "label": p["label"]} for p in state.custom_presets]
@@ -1268,6 +1491,9 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
     elif t == "clipboard_get":
         # B7: Clipboard readback
         await handle_clipboard_get(app, client, msg)
+    elif t == "log_tail_get" and state.log_tail:
+        # B9: bounded manual snapshot, unicast to the requester only
+        await handle_log_tail_get(app, client, msg)
     else:
         await safe_send_json(client, {"t": "error", "msg": f"unknown message type: {t!r}"})
 
@@ -1359,6 +1585,7 @@ async def ws_handler(request: web.Request):
         if client.authed:
             # B7: Send capabilities when no PIN configured
             await send_b7_capabilities(app, client)
+            await send_log_tail_catalog(app, client)  # B9 (no-PIN is refused at startup; harmless)
             # B4: Send custom presets list when no PIN configured
             if state.custom_presets:
                 items = [{"id": p["id"], "label": p["label"]} for p in state.custom_presets]
@@ -1574,7 +1801,10 @@ async def on_cleanup(app: web.Application):
             await task
 
 
-def build_app(cfg: Config, ctl: InputController, custom_presets: list = None) -> web.Application:
+def build_app(cfg: Config, ctl: InputController, custom_presets: list = None,
+              log_tail: dict = None) -> web.Application:
+    if log_tail and not cfg.pin:
+        sys.exit("ERROR: --log-tail-config requires --pin or ACCESS_PIN to be set")
     app = web.Application()
     app["cfg"] = cfg
     app["ctl"] = ctl
@@ -1586,6 +1816,7 @@ def build_app(cfg: Config, ctl: InputController, custom_presets: list = None) ->
     # stay as app keys.
     state = State(cfg)
     state.custom_presets = custom_presets
+    state.log_tail = log_tail or None
     app["state"] = state
 
     web_dir = Path(__file__).resolve().parent.parent / "web"
@@ -1631,6 +1862,8 @@ def parse_args():
                    help="B4: load custom presets from JSON file (absolute path); requires --pin")
     p.add_argument("--clipboard-read", action="store_true",
                    help="B7: enable laptop-to-phone clipboard readback; requires --pin")
+    p.add_argument("--log-tail-config", default=None, metavar="PATH",
+                   help="B9: JSON allowlist of local log files the phone may tail on demand; requires --pin")
     return p.parse_args()
 
 
@@ -1696,6 +1929,14 @@ def main():
     if args.clipboard_read and not pin:
         sys.exit("ERROR: --clipboard-read requires --pin or ACCESS_PIN to be set")
 
+    # B9: PIN is mandatory; the loader never echoes configured paths
+    log_tail = None
+    if args.log_tail_config:
+        if not pin:
+            sys.exit("ERROR: --log-tail-config requires --pin or ACCESS_PIN to be set")
+        log_tail = load_log_tail_config(args.log_tail_config)
+        log.info("log tail: %d file(s) enabled", len(log_tail))
+
     ntfy = args.ntfy or os.environ.get("NTFY_URL") or None
     click = args.notify_click or os.environ.get("NOTIFY_CLICK_URL") or None
     if ntfy:
@@ -1742,7 +1983,7 @@ def main():
         log.warning("pynput unavailable - input will be a no-op; video streaming still works")
 
     ctl = InputController()
-    app = build_app(cfg, ctl, custom_presets)
+    app = build_app(cfg, ctl, custom_presets, log_tail)
 
     print_banner(cfg)
 

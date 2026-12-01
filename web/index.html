@@ -593,6 +593,48 @@
         margin-bottom: 24px;
       }
       
+      /* ---------- B9 log tail panel ---------- */
+      #logPanel {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.75);
+        z-index: 999;
+        display: flex;
+      }
+      #logPanel .panel {
+        width: 100%;
+        max-width: 480px;
+        max-height: 90vh;
+        background: #12151c;
+        border-radius: 16px 16px 0 0;
+        margin: auto auto 0 auto;
+        padding: 20px;
+        overflow-y: auto;
+        color: #e8edf5;
+      }
+      #logPanel h2 { margin: 0 0 12px 0; font-size: 18px; }
+      #logPanel .row { display: flex; gap: 8px; margin-bottom: 10px; }
+      #logPanel select, #logPanel button {
+        flex: 1;
+        min-height: 44px;
+        font-size: 15px;
+        border-radius: 8px;
+        border: 1px solid #2a3140;
+        background: #1b2030;
+        color: #e8edf5;
+      }
+      #logPanel pre {
+        margin: 10px 0 0 0;
+        padding: 10px;
+        background: #0b0d12;
+        border-radius: 8px;
+        max-height: 45vh;
+        overflow: auto;
+        font-size: 12px;
+        white-space: pre-wrap;
+        word-break: break-all;
+      }
+      #logPanel .status { font-size: 13px; color: #8993a6; min-height: 20px; margin-top: 8px; }
       #settings {
         position: fixed;
         inset: 0;
@@ -963,6 +1005,7 @@
           <button class="dockbtn" data-mod="alt" aria-label="Alt, sticky" aria-pressed="false">Alt</button>
           <button class="dockbtn" data-mod="shift" aria-label="Shift, sticky" aria-pressed="false">Shift</button>
           <button class="dockbtn hidden" id="dkTransfer" aria-label="Text and clipboard">&#128203;</button>
+          <button class="dockbtn hidden" id="dkLog" aria-label="Log tail">Log</button>
           <button class="dockbtn" id="dkSet" aria-label="Settings">&#9881;</button>
         </div>
       </div>
@@ -994,6 +1037,27 @@
         </div>
         
         <button id="closeTransfer">Close</button>
+      </div>
+    </div>
+
+    <div id="logPanel" class="hidden" role="dialog" aria-label="Laptop log tail">
+      <div class="panel">
+        <h2>Log tail</h2>
+        <div class="row">
+          <select id="logSel" aria-label="Log file"></select>
+          <select id="logLines" aria-label="Number of lines">
+            <option value="20">20 lines</option>
+            <option value="80" selected>80 lines</option>
+            <option value="200">200 lines</option>
+          </select>
+        </div>
+        <div class="row">
+          <button id="logRefresh" type="button">Refresh</button>
+          <button id="logClear" type="button">Clear</button>
+          <button id="logClose" type="button">Close</button>
+        </div>
+        <div class="status" id="logStatus" role="status" aria-live="polite"></div>
+        <pre id="logOut" aria-label="Log snapshot"></pre>
       </div>
     </div>
 
@@ -1264,6 +1328,7 @@
             setStatus("connected");
           };
           ws.onclose = function () {
+            logTailReset(true);
             stopWatchdog();
             clearMods();
             setStatus("disconnected");
@@ -1485,7 +1550,14 @@
             case "clipboard_result":
               handleClipboardResult(msg);
               break;
+            case "log_tail_catalog":
+              logTailCatalog(msg.items);
+              break;
+            case "log_tail_result":
+              logTailResult(msg);
+              break;
             case "auth_fail":
+              logTailReset(true);
               authed = false;
               authFailCount++;
               clearStoredPin();
@@ -2949,6 +3021,99 @@
           b7Caps = { sendText: false, clipboardRead: false };
           originalForceReconnect();
         };
+
+        /* =========================================================================
+         * B9 log tail: manual snapshots only. Server text goes to textContent
+         * only; no timers except the one-shot 60 s auto-clear; nothing stored.
+         * ========================================================================= */
+        var dkLog = document.getElementById("dkLog");
+        var logPanel = document.getElementById("logPanel");
+        var logSel = document.getElementById("logSel");
+        var logLines = document.getElementById("logLines");
+        var logOut = document.getElementById("logOut");
+        var logStatus = document.getElementById("logStatus");
+        var logClearTimer = null;
+        var LOG_MSGS = {
+          invalid_request: "Invalid request.",
+          not_found: "Unknown log.",
+          rate_limited: "Too fast, wait a second.",
+          busy: "Busy, try again.",
+          not_text: "File is not UTF-8 text.",
+          read_failed: "Could not read the log.",
+        };
+
+        function logTailClearText() {
+          if (logClearTimer) {
+            clearTimeout(logClearTimer);
+            logClearTimer = null;
+          }
+          logOut.textContent = "";
+        }
+
+        function logTailReset(hideButton) {
+          logTailClearText();
+          logStatus.textContent = "";
+          logPanel.classList.add("hidden");
+          if (hideButton) {
+            dkLog.classList.add("hidden");
+            logSel.textContent = "";
+          }
+        }
+
+        function logTailCatalog(items) {
+          logSel.textContent = "";
+          if (!Array.isArray(items) || !items.length) {
+            dkLog.classList.add("hidden");
+            return;
+          }
+          items.forEach(function (it) {
+            if (!it || typeof it.id !== "string" || typeof it.label !== "string") return;
+            var o = document.createElement("option");
+            o.value = it.id;
+            o.textContent = it.label;
+            logSel.appendChild(o);
+          });
+          if (logSel.options.length) dkLog.classList.remove("hidden");
+        }
+
+        function logTailResult(msg) {
+          if (!msg.ok) {
+            logTailClearText();
+            logStatus.textContent = LOG_MSGS[msg.code] || "Log request failed.";
+            return;
+          }
+          logOut.textContent = typeof msg.text === "string" ? msg.text : "";
+          logStatus.textContent =
+            (Number(msg.lines) || 0) + " line(s)" + (msg.clipped ? ", clipped" : "") + ". Clears in 60 s.";
+          if (logClearTimer) clearTimeout(logClearTimer);
+          logClearTimer = setTimeout(function () {
+            logTailClearText();
+            logStatus.textContent = "Cleared.";
+          }, 60000);
+        }
+
+        dkLog.addEventListener("click", function () {
+          logPanel.classList.remove("hidden");
+        });
+        document.getElementById("logRefresh").addEventListener("click", function () {
+          if (!logSel.value) return;
+          logStatus.textContent = "Loading…";
+          sendJSON({ t: "log_tail_get", id: logSel.value, lines: parseInt(logLines.value, 10) });
+        });
+        document.getElementById("logClear").addEventListener("click", function () {
+          logTailClearText();
+          logStatus.textContent = "";
+        });
+        document.getElementById("logClose").addEventListener("click", function () {
+          logTailReset(false);
+        });
+        logSel.addEventListener("change", function () {
+          logTailClearText();
+          logStatus.textContent = "";
+        });
+        document.addEventListener("visibilitychange", function () {
+          if (document.hidden) logTailClearText();
+        });
 
         /* =========================================================================
          * Key/combo handlers and preset palette

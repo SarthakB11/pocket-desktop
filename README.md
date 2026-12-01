@@ -31,6 +31,7 @@ anywhere over Tailscale.
 - **Keep screen awake** toggle (Screen Wake Lock, where the browser allows it)
 - **Text transfer**: send single-line Unicode text from phone to the focused Windows app without pressing Enter; works for long passwords, prompts, or commands that need review before submission
 - **Clipboard snapshot**: fetch the current Windows clipboard text to the phone with one explicit tap (opt-in with `--clipboard-read`, requires PIN); read-only, no sync or polling
+- **Log tail** (opt-in): view the last lines of a few laptop log files you list at startup with `--log-tail-config`; requires PIN, explicit refresh only, UTF-8 text, 8 KiB per snapshot, no polling (see below)
 - **Phone notifications** through [ntfy](https://ntfy.sh): see [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md)
 - **Origin check** on the WebSocket, so other web pages cannot drive your desktop
 - Preset buttons for the Start menu, Explorer, Chrome, a terminal, Claude Code, window switching and more
@@ -63,6 +64,21 @@ desktop) and a phone on the same network, or both on the same Tailscale account.
 3. Check it on the laptop first: open `http://127.0.0.1:8765`. If that fails, the phone will too.
 
 4. On the phone, open one of the printed URLs and enter the PIN.
+
+### Log tail
+
+Create a JSON file outside `web/` that lists up to 8 existing log files by absolute path:
+
+```json
+{"version": 1, "logs": [{"id": "solver", "label": "Solver", "path": "C:\\work\\run.log"}]}
+```
+
+Start with `--pin <code> --log-tail-config <that file>`. A PIN is mandatory. The phone only sees the
+IDs and labels and taps Refresh for a snapshot of up to 200 lines (64 KiB scanned, 8 KiB returned).
+Only the phone that asked receives it, and the text clears after 60 seconds or when the panel
+closes. Limits: UTF-8 text only (binary files are refused), files must exist at startup, no
+symlinks or network paths, and the file is a best-effort snapshot, not a live stream. Logs can
+contain secrets, so list only files you are happy to read on the phone.
 
 ### Remote access with Tailscale
 
