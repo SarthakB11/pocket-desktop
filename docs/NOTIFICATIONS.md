@@ -106,3 +106,20 @@ anything from the remote session into a notification, and never prints or logs t
 - Messages are one line, 200 characters at most, 4 KiB request body at most.
 - Rate limit: about one per second with a burst of five, then `429`.
 - Delivery is fire and forget: a failure to reach ntfy is logged (error class only) but not reported to the caller.
+
+## Event rules (opt-in, Windows only)
+
+`--event-rules-config PATH` (requires a PIN) lets the operator define up to 8 one-shot rules: a
+`process` rule fires when every instance of an image name has exited, a `window` rule fires when a
+title substring match starts or ends. The phone can only arm or disarm a configured id; it cannot
+supply a name, title, path or PID. A rule fires once, then disarms. Jobs running inside WSL are not
+visible to these rules.
+
+- The notification text is the operator's label plus a fixed suffix (`process exited` or
+  `window state changed`). No title, image name, PID or screen content is ever sent or logged.
+- A change must hold for two consecutive polls. A probe error, timeout or empty result counts as
+  unknown and never fires; three unknown polls in a row disarm everything silently.
+- Limits: at most 3 event notifications in a burst (refill one per minute) and 20 per hour, shared by
+  all clients. Armed rules expire after `max_armed_minutes` (default 720, max 1440). Nothing is
+  persisted, so a server restart disarms all rules.
+- With no armed rule the server does no polling at all.
