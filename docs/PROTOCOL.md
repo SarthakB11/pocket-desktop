@@ -399,3 +399,41 @@ socket disconnects; its held descriptor is closed at the same moment.
   persisted in Cache Storage on a secure-context origin (response headers alone cannot prevent that).
 - Without the flag, no catalog is sent, `file_pull_request` is an unknown message type, and `GET
   /file` returns `404`.
+
+## B11 Event rules (opt-in, Windows only, one-shot)
+
+Enabled only with `--event-rules-config PATH` (requires a PIN, Windows server). The file is strict JSON,
+at most 64 KiB, outside `web/`:
+
+```
+{"version":1,"poll_seconds":5,"max_armed_minutes":720,"rules":[
+ {"id":"render","label":"Render","kind":"process","image":"ffmpeg.exe"},
+ {"id":"agent","label":"Agent","kind":"window","title_contains":"claude","fire_on":"match_ends"}]}
+```
+
+1 to 8 rules; `id` is `[a-z][a-z0-9_-]{0,31}`; `label` 1..40 chars without control or bidi characters;
+`image` ends in `.exe` or `.com`; `title_contains` is 3..64 chars (NFC, case-insensitive);
+`fire_on` is `match_ends` or `match_starts`; `poll_seconds` 2..60; `max_armed_minutes` 1..1440.
+Unknown keys, duplicate keys and NaN are refused. Error messages never contain configured values.
+
+After authentication the server sends the catalog (its presence is the capability signal), and
+re-broadcasts it to every authenticated client whenever it changes (arming is server-wide):
+
+```
+{"t":"event_rules","items":[{"id":"render","label":"Render","kind":"process","armed":false}]}
+```
+
+Client request, exact keys only, `on` a real boolean, at most one per second per client:
+
+```
+{"t":"event_arm","id":"render","on":true}
+{"t":"event_arm_result","ok":true,"code":"ok","id":"render"}
+{"t":"event_arm_result","ok":false,"code":"not_available"}
+```
+
+Codes are fixed: `ok`, `already`, `not_available` (probe failed, or the baseline is wrong: a process rule
+needs the image running, `match_ends` needs a match, `match_starts` needs none), `rate`, `busy`,
+`unknown_id`, `invalid_request`. `id` is only echoed for a configured id.
+When a rule fires, all authenticated clients get `{"t":"event_fired","id":"render","label":"Render"}`
+and, if ntfy is configured, one notification (see `docs/NOTIFICATIONS.md`). Without the flag, `event_arm`
+gets the usual unknown-message error and no catalog is sent.

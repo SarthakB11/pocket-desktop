@@ -1,6 +1,6 @@
 // Minimal service worker: network-first shell (falls back to cache offline),
 // network-passthrough for everything else.
-const CACHE = "laptop-remote-v11";  // B8-Lite: bumped; download route excluded from cache
+const CACHE = "laptop-remote-v12";  // B11: bumped for the event rules card
 const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
