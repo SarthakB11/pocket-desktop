@@ -1,6 +1,6 @@
 // Minimal service worker: network-first shell (falls back to cache offline),
 // network-passthrough for everything else.
-const CACHE = "laptop-remote-v9";  // B5: bumped for follow mode
+const CACHE = "laptop-remote-v10";  // B6-Lite: bumped for Previous window button
 const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
