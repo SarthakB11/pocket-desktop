@@ -157,6 +157,7 @@ class ClientRecord:
     preauth_count: int = 0  # pre-auth message counter, see FIX S5
     last_b7_operation: float = 0.0  # B7: timestamp of last send_text or clipboard_get for rate limit
     last_log_tail: float = 0.0      # B9: timestamp of last log_tail_get for rate limit
+    last_prev_window: float = 0.0   # B6: timestamp of last prev_window for rate limit
 
 
 class State:
@@ -1036,6 +1037,29 @@ def _validate_send_text(msg: dict) -> tuple[bool, Optional[str], str]:
     return (True, text, "")
 
 
+async def handle_prev_window(ctl, client: ClientRecord, msg: dict):
+    """B6-Lite: one fixed Alt+Tab. No window metadata is read, logged or returned."""
+    async def reply(code=None):
+        out = {"t": "prev_window_result", "ok": code is None}
+        if code:
+            out["code"] = code
+        await safe_send_json(client, out)
+
+    if set(msg) != {"t"}:
+        return await reply("invalid_request")
+    now = time.monotonic()
+    if now - client.last_prev_window < 1.0:
+        return await reply("rate_limited")
+    if not ctl.available:
+        return await reply("unsupported")
+    client.last_prev_window = now
+    try:
+        ctl.combo(["alt", "tab"])
+    except Exception:
+        return await reply("failed")
+    await reply()
+
+
 async def handle_send_text(app: web.Application, client: ClientRecord, msg: dict):
     """Handle send_text message: Unicode injection without Enter."""
     state: State = app["state"]
@@ -1485,6 +1509,9 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
         update_stream_params(app, msg)
     elif t == "ping":
         await safe_send_json(client, {"t": "pong"})
+    elif t == "prev_window":
+        # B6-Lite: fixed Previous window action, unicast fixed result
+        await handle_prev_window(ctl, client, msg)
     elif t == "send_text":
         # B7: Unicode text injection without Enter
         await handle_send_text(app, client, msg)

@@ -929,6 +929,9 @@
           <button class="pbtn" data-preset="switch">
             <span class="ic">&#8644;</span>Switch
           </button>
+          <button class="pbtn" id="prevWindowBtn" type="button">
+            <span class="ic">&#8630;</span>Prev
+          </button>
           <button class="pbtn" data-preset="task_view">
             <span class="ic">&#8862;&#8677;</span>Tasks
           </button>
@@ -1547,6 +1550,9 @@
               break;
             case "capabilities":
               handleCapabilities(msg.items || []);
+              break;
+            case "prev_window_result":
+              if (!msg.ok) setHint(msg.code === "rate_limited" ? "Previous window: wait 1s" : "Previous window failed");
               break;
             case "send_text_result":
               handleSendTextResult(msg);
@@ -2720,6 +2726,10 @@
             });
           },
         );
+
+        document.getElementById("prevWindowBtn").addEventListener("click", function () {
+          sendJSON({ t: "prev_window" });
+        });
 
         /* B4: Custom presets - dynamic rendering with safe DOM insertion */
         var customPresetsContainer = document.getElementById("customPresets");

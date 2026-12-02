@@ -166,6 +166,16 @@ to the caller. See `docs/NOTIFICATIONS.md`.
 **Request**: `{"t":"send_text","text":"<string>"}`  
 **Result**: `{"t":"send_text_result","ok":<bool>,"code":"..."?}`
 
+## B6-Lite: Previous window
+
+Client to server (PIN-authenticated only): `{"t":"prev_window"}` with no other fields. The server performs one
+fixed Alt+Tab and replies to the requester only: `{"t":"prev_window_result","ok":<bool>,"code":"invalid_request"|"rate_limited"|"unsupported"|"failed"?}`
+(`code` present only when `ok=false`). Rate limit: one request per second per connection.
+
+No window titles, process names, handles or counts are read, logged, stored or sent. There is no polling or
+background work. Alt+Tab toggles the two most recent windows; Windows may refuse focus, and a successful
+send does not confirm that focus changed. Old servers answer with an `error` message for the unknown type.
+
 **Validation rules** (server enforces strictly, rejects invalid requests):
 - Exact keys: `t` and `text` only (no extra fields).
 - `text` must be a JSON string (not null, number, etc.).
