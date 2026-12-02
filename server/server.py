@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import socket
 import stat
@@ -33,7 +34,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -158,6 +159,7 @@ class ClientRecord:
     last_b7_operation: float = 0.0  # B7: timestamp of last send_text or clipboard_get for rate limit
     last_log_tail: float = 0.0      # B9: timestamp of last log_tail_get for rate limit
     last_prev_window: float = 0.0   # B6: timestamp of last prev_window for rate limit
+    last_file_pull: float = 0.0     # B8: timestamp of last file_pull_request for rate limit
 
 
 class State:
@@ -196,6 +198,8 @@ class State:
         self.clipboard_transfer_lock = asyncio.Lock()  # B7: global lock for send_text and clipboard_get
         self.log_tail = None          # B9: {id: {"label", "path"}} from startup config, None when disabled
         self.log_tail_lock = asyncio.Lock()  # B9: one log read at a time, globally
+        self.file_pull = None         # B8: {id: {"alias", "path", "max_bytes"}} startup config, None when disabled
+        self.file_slot = None         # B8: the single outstanding/in-flight capability (holds the open fd), None when idle
 
 
 NOTIFY_BURST = 5          # token bucket: burst size, refilled at 1 token/s
@@ -1156,6 +1160,38 @@ def _log_tail_label_ok(label: str) -> bool:
     return all(unicodedata.category(c)[0] != "C" and c not in _BIDI for c in label)
 
 
+def _resolve_allowlist_path(raw, web_dir: str, fail: str) -> str:
+    """Validate one operator-configured absolute path and return its canonical
+    form. Shared by the B9 log-tail and B8 file-pull loaders so the most
+    security-critical path checks live in exactly one place. Rejects anything
+    that is not a plain absolute path to an existing regular file whose exact
+    spelling resolves to itself (no symlink/junction/reparse redirect, no UNC,
+    no ``..``, nothing under ``web/``). Calls ``sys.exit(fail)`` on any problem;
+    ``fail`` must never contain the path."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw or not os.path.isabs(raw):
+        sys.exit(fail)
+    norm = raw.replace("\\", "/")
+    if norm.startswith("//") or ".." in norm.split("/"):
+        sys.exit(fail)
+    try:
+        lst = os.lstat(raw)  # final component must itself be a regular file (no symlink)
+        if not stat.S_ISREG(lst.st_mode):
+            sys.exit(fail)
+        if getattr(lst, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            sys.exit(fail)
+        canon = os.path.realpath(raw)
+    except OSError:
+        sys.exit(fail)
+    if os.path.normcase(canon) != os.path.normcase(os.path.abspath(raw)):
+        sys.exit(fail)  # a parent link/junction redirects it; require the exact spelling
+    try:
+        if os.path.commonpath([os.path.normcase(canon), os.path.normcase(web_dir)]) == os.path.normcase(web_dir):
+            sys.exit(fail)
+    except ValueError:
+        pass  # different drives: cannot be under web/
+    return canon
+
+
 def load_log_tail_config(path: str) -> dict:
     """Strictly load the startup-only log allowlist. Returns {id: {label, path}}
     with canonical absolute paths. Exits on any problem; messages name the
@@ -1194,27 +1230,7 @@ def load_log_tail_config(path: str) -> dict:
         if not isinstance(label, str) or not (1 <= len(label.strip()) <= 40) or not _log_tail_label_ok(label.strip()):
             sys.exit(f"ERROR: --log-tail-config {lid}: label invalid")
         fail = f"ERROR: --log-tail-config {lid}: path rejected"
-        if not isinstance(raw, str) or not raw or "\x00" in raw or not os.path.isabs(raw):
-            sys.exit(fail)
-        norm = raw.replace("\\", "/")
-        if norm.startswith("//") or ".." in norm.split("/"):
-            sys.exit(fail)
-        try:
-            lst = os.lstat(raw)  # final component must itself be a regular file (no symlink)
-            if not stat.S_ISREG(lst.st_mode):
-                sys.exit(fail)
-            if getattr(lst, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
-                sys.exit(fail)
-            canon = os.path.realpath(raw)
-        except OSError:
-            sys.exit(fail)
-        if os.path.normcase(canon) != os.path.normcase(os.path.abspath(raw)):
-            sys.exit(fail)  # a parent link/junction redirects it; require the exact spelling
-        try:
-            if os.path.commonpath([os.path.normcase(canon), os.path.normcase(web_dir)]) == os.path.normcase(web_dir):
-                sys.exit(fail)
-        except ValueError:
-            pass  # different drives: cannot be under web/
+        canon = _resolve_allowlist_path(raw, web_dir, fail)
         out[lid] = {"label": label.strip(), "path": canon}
     cfg_real = os.path.realpath(path)
     try:
@@ -1360,6 +1376,279 @@ async def handle_log_tail_get(app: web.Application, client: ClientRecord, msg: d
 
 
 # ==========================================================================
+# B8-Lite file pull - operator-allowlisted exact files, one-use capability
+# over the authenticated WS, redeemed once on a Host-defended HTTP GET.
+#
+# Bytes never ride the WS binary channel (that is the JPEG frame path). The
+# phone supplies no path: it names a catalog id over the authed socket, the
+# server opens and verifies the file with the same opened-handle discipline
+# as B9 (_open_log_safely), mints a short-lived single-use token bound to
+# that already-open fd, and streams from that fd on GET /file. No
+# web.FileResponse / sendfile-by-path: those reopen by name at send time and
+# reintroduce the TOCTOU the opened-handle check exists to close.
+# ==========================================================================
+FILE_PULL_MAX_ENTRIES = 16
+FILE_PULL_MAX_BYTES = 5 * 1024 * 1024   # 5 MiB hard global cap
+FILE_PULL_CHUNK = 64 * 1024             # stream buffer; memory is O(chunk)
+FILE_PULL_MAX_CONFIG = 64 * 1024
+FILE_PULL_TOKEN_TTL = 15.0              # seconds a minted capability stays valid
+FILE_PULL_MAX_ALIAS = 128
+
+# Positive allowlist of passive file extensions. Active web content
+# (HTML/SVG/XML/JS/WASM) and executables are excluded by construction: an
+# extension not in this set is rejected at startup. Bytes are always served
+# as application/octet-stream with attachment + nosniff, so nothing here is
+# ever rendered inline from the app origin.
+FILE_PULL_ALLOWED_EXT = frozenset({
+    ".txt", ".log", ".csv", ".tsv", ".json", ".md", ".markdown",
+    ".pdf", ".xlsx", ".xls", ".docx", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+})
+# Windows reserved device names (any extension) - never a safe download alias.
+_WIN_RESERVED = frozenset(
+    ["con", "prn", "aux", "nul"]
+    + ["com%d" % i for i in range(1, 10)]
+    + ["lpt%d" % i for i in range(1, 10)]
+)
+
+
+def _file_alias_ok(alias: str) -> bool:
+    """A download alias must be a bare, passive-typed basename with no path,
+    control, bidi, or reserved-device content."""
+    if not isinstance(alias, str) or not (1 <= len(alias) <= FILE_PULL_MAX_ALIAS):
+        return False
+    if any(c in alias for c in "/\\:\x00") or "\r" in alias or "\n" in alias:
+        return False
+    if not _log_tail_label_ok(alias):  # no control / bidi characters
+        return False
+    if alias != alias.strip() or alias.endswith(".") or alias.endswith(" "):
+        return False
+    stem, ext = os.path.splitext(alias)
+    if ext.lower() not in FILE_PULL_ALLOWED_EXT:
+        return False
+    if stem.split(".")[0].lower() in _WIN_RESERVED:
+        return False
+    return True
+
+
+def load_file_pull_config(path: str) -> dict:
+    """Strictly load the startup-only file-pull allowlist. Returns
+    {id: {alias, path, max_bytes}} with canonical absolute paths. Exits on any
+    problem; messages name the entry id at most, never a path. Reuses the
+    shared path validator (_resolve_allowlist_path) so the file-safety rules
+    are identical to B9's."""
+    try:
+        cfg_path = Path(path)
+        st = cfg_path.stat()
+        if not cfg_path.is_file():
+            sys.exit("ERROR: --file-pull-config is not a regular file")
+        if st.st_size > FILE_PULL_MAX_CONFIG:
+            sys.exit("ERROR: --file-pull-config too large (max 64 KiB)")
+        text = cfg_path.read_bytes().decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        sys.exit("ERROR: --file-pull-config is not valid UTF-8")
+    except OSError:
+        sys.exit("ERROR: cannot read --file-pull-config")
+    try:
+        doc = json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_nan_inf)
+    except ValueError:
+        sys.exit("ERROR: --file-pull-config is not valid JSON")
+    if not isinstance(doc, dict) or set(doc) != {"version", "files"} or doc["version"] != 1:
+        sys.exit("ERROR: --file-pull-config must be an object with version 1 and files")
+    files = doc["files"]
+    if not isinstance(files, list) or not (1 <= len(files) <= FILE_PULL_MAX_ENTRIES):
+        sys.exit("ERROR: --file-pull-config files must have 1-16 entries")
+    web_dir = os.path.realpath(Path(__file__).resolve().parent.parent / "web")
+    out = {}
+    for idx, e in enumerate(files):
+        if not isinstance(e, dict) or not {"id", "alias", "path"} <= set(e) or not set(e) <= {"id", "alias", "path", "max_bytes"}:
+            sys.exit(f"ERROR: --file-pull-config entry {idx} keys must be id, alias, path and optional max_bytes")
+        fid, alias, raw = e["id"], e["alias"], e["path"]
+        if not isinstance(fid, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", fid):
+            sys.exit(f"ERROR: --file-pull-config entry {idx} id invalid")
+        if fid in out:
+            sys.exit(f"ERROR: --file-pull-config duplicate id {fid}")
+        if not _file_alias_ok(alias):
+            sys.exit(f"ERROR: --file-pull-config {fid}: alias invalid or not a passive file type")
+        max_bytes = e.get("max_bytes", FILE_PULL_MAX_BYTES)
+        if type(max_bytes) is not int or not (1 <= max_bytes <= FILE_PULL_MAX_BYTES):
+            sys.exit(f"ERROR: --file-pull-config {fid}: max_bytes must be 1..{FILE_PULL_MAX_BYTES}")
+        fail = f"ERROR: --file-pull-config {fid}: path rejected"
+        canon = _resolve_allowlist_path(raw, web_dir, fail)
+        # The served file's own extension must be a passive type too, so an
+        # active-content file cannot be hidden behind a passive-looking alias.
+        if os.path.splitext(canon)[1].lower() not in FILE_PULL_ALLOWED_EXT:
+            sys.exit(fail)
+        out[fid] = {"alias": alias, "path": canon, "max_bytes": max_bytes}
+    cfg_real = os.path.realpath(path)
+    try:
+        if os.path.commonpath([os.path.normcase(cfg_real), os.path.normcase(web_dir)]) == os.path.normcase(web_dir):
+            sys.exit("ERROR: --file-pull-config must not be under web/")
+    except ValueError:
+        pass
+    return out
+
+
+def _file_pull_clear(state: "State"):
+    """Drop the single outstanding capability and close its held fd, if any."""
+    slot = state.file_slot
+    state.file_slot = None
+    if slot is not None:
+        with contextlib.suppress(OSError):
+            os.close(slot["fd"])
+
+
+def _content_disposition(alias: str) -> str:
+    """RFC 6266 attachment disposition: an ASCII fallback plus a UTF-8
+    filename*. The alias is already validated to a safe bare basename."""
+    ascii_fallback = alias.encode("ascii", "replace").decode("ascii").replace('"', "_").replace("\\", "_")
+    return "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (ascii_fallback, quote(alias, safe=""))
+
+
+async def send_file_pull_catalog(app: web.Application, client: ClientRecord):
+    table = app["state"].file_pull
+    if table:
+        items = [{"id": k, "alias": v["alias"], "size": None} for k, v in table.items()]
+        await safe_send_json(client, {"t": "file_catalog", "items": items})
+
+
+async def handle_file_pull_request(app: web.Application, client: ClientRecord, msg: dict):
+    """Mint a one-use capability for an exact allowlisted file. Unicast only.
+    Opens and verifies the file here (B9 opened-handle discipline), then holds
+    that fd with the token so GET /file streams the already-verified handle."""
+    state: State = app["state"]
+
+    async def fail(code):
+        await safe_send_json(client, {"t": "file_pull_result", "ok": False, "code": code})
+
+    fid = msg.get("id")
+    if (set(msg) != {"t", "id"} or not isinstance(fid, str)
+            or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", fid)):
+        return await fail("invalid_request")
+    entry = state.file_pull.get(fid)
+    if entry is None:
+        return await fail("not_found")
+    now = time.monotonic()
+    if now - client.last_file_pull < 1.0:
+        return await fail("rate_limited")
+    # One transfer/outstanding capability globally (memory-tight host). An
+    # expired leftover is reclaimed rather than blocking a fresh request.
+    if state.file_slot is not None:
+        if now >= state.file_slot["expires"]:
+            _file_pull_clear(state)
+        else:
+            return await fail("busy")
+    client.last_file_pull = now
+    try:
+        fd = _open_log_safely(entry["path"])  # shared opened-handle verifier
+    except OSError:
+        return await fail("unavailable")
+    try:
+        size = os.fstat(fd).st_size
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return await fail("unavailable")
+    cap = min(entry["max_bytes"], FILE_PULL_MAX_BYTES)
+    if size > cap:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return await fail("too_large")
+    token = secrets.token_urlsafe(32)  # ~256 bits
+    state.file_slot = {
+        "token": token,
+        "fd": fd,
+        "alias": entry["alias"],
+        "size": size,
+        "cap": cap,
+        "peer": _auth_ip_key(client.peer),
+        "client": client,
+        "expires": now + FILE_PULL_TOKEN_TTL,
+        "consumed": False,
+    }
+    await safe_send_json(client, {"t": "file_pull_token", "id": fid, "token": token,
+                                  "alias": entry["alias"], "size": size,
+                                  "ttl": int(FILE_PULL_TOKEN_TTL)})
+
+
+async def handle_file_get(request: web.Request):
+    """Redeem a capability once and stream the verified fd. Every failure
+    (no/bad/expired/replayed token, wrong peer, forbidden Host) returns one
+    fixed non-leaking error and no bytes - a caller cannot tell them apart."""
+    app = request.app
+    state: State = app["state"]
+    forbidden = web.HTTPForbidden(text="forbidden")
+
+    if not state.file_pull:
+        raise web.HTTPNotFound(text="not found")
+    if _file_route_forbidden(request):
+        raise forbidden
+
+    token = request.headers.get("X-File-Token", "")
+    slot = state.file_slot
+    now = time.monotonic()
+    if (slot is None or slot["consumed"] or now >= slot["expires"]
+            or not isinstance(token, str) or not token
+            or not hmac.compare_digest(token, slot["token"])
+            or _file_remote_ip(request) != slot["peer"]):
+        raise forbidden
+    # Correct, live, single-use token from the minting peer: consume it now so
+    # a replay (even mid-stream) and any concurrent mint both see it gone.
+    slot["consumed"] = True
+    state.file_slot = None
+    fd, alias, size, cap = slot["fd"], slot["alias"], slot["size"], slot["cap"]
+
+    resp = web.StreamResponse(status=200, headers={
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": _content_disposition(alias),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Referrer-Policy": "no-referrer",
+    })
+    loop = asyncio.get_event_loop()
+    try:
+        await resp.prepare(request)
+        remaining = min(size, cap)  # authorized length; stop here even if the file grew
+        os.lseek(fd, 0, os.SEEK_SET)
+        while remaining > 0:
+            chunk = await loop.run_in_executor(None, os.read, fd, min(FILE_PULL_CHUNK, remaining))
+            if not chunk:
+                break
+            await resp.write(chunk)
+            remaining -= len(chunk)
+        await resp.write_eof()
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    return resp
+
+
+def _file_remote_ip(request: web.Request) -> str:
+    peer = request.transport.get_extra_info("peername") if request.transport else None
+    if peer:
+        return str(peer[0]).split("%")[0]
+    return str(request.remote or "?")
+
+
+def _file_route_forbidden(request: web.Request) -> Optional[str]:
+    """Defense in depth for the download route. The capability is the real
+    gate; this adds the same DNS-rebinding Host defense /ws has, and applies
+    it even when there is no Origin (a top-level download navigation)."""
+    reason = origin_rejection(request)  # rejects a mismatched Origin when present
+    if reason:
+        return reason
+    split = _split_hostport(request.headers.get("Host", ""), 80)
+    if not split or not split[0]:
+        return "missing or malformed Host"
+    host = split[0]
+    me = socket.gethostname().lower()
+    allowed = {"localhost", me, me.split(".")[0]} | set(request.app["cfg"].allow_hosts)
+    if not (_is_ip_literal(host) or host in allowed):
+        return "Host name is not allowed"
+    return None
+
+
+# ==========================================================================
 # Stream parameter updates ({"t":"q", ...})
 # ==========================================================================
 def update_stream_params(app: web.Application, msg: dict):
@@ -1421,6 +1710,7 @@ async def handle_auth(app: web.Application, client: ClientRecord, msg: dict):
         # B7: Send capabilities after successful auth
         await send_b7_capabilities(app, client)
         await send_log_tail_catalog(app, client)  # B9
+        await send_file_pull_catalog(app, client)  # B8
         # B4: Send custom presets list after successful auth
         if state.custom_presets:
             items = [{"id": p["id"], "label": p["label"]} for p in state.custom_presets]
@@ -1521,6 +1811,9 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
     elif t == "log_tail_get" and state.log_tail:
         # B9: bounded manual snapshot, unicast to the requester only
         await handle_log_tail_get(app, client, msg)
+    elif t == "file_pull_request" and state.file_pull:
+        # B8: mint a one-use download capability, unicast to the requester only
+        await handle_file_pull_request(app, client, msg)
     else:
         await safe_send_json(client, {"t": "error", "msg": f"unknown message type: {t!r}"})
 
@@ -1613,6 +1906,7 @@ async def ws_handler(request: web.Request):
             # B7: Send capabilities when no PIN configured
             await send_b7_capabilities(app, client)
             await send_log_tail_catalog(app, client)  # B9 (no-PIN is refused at startup; harmless)
+            await send_file_pull_catalog(app, client)  # B8 (no-PIN is refused at startup; harmless)
             # B4: Send custom presets list when no PIN configured
             if state.custom_presets:
                 items = [{"id": p["id"], "label": p["label"]} for p in state.custom_presets]
@@ -1640,6 +1934,10 @@ async def ws_handler(request: web.Request):
     finally:
         state.clients.discard(client)
         log.info("client disconnected: %s", client.peer)
+        # B8: a capability is bound to the socket that minted it - drop it (and
+        # close its held fd) the moment that socket goes away.
+        if state.file_slot is not None and state.file_slot["client"] is client:
+            _file_pull_clear(state)
         # Reset stream params to config defaults when last authenticated client disconnects,
         # so low-power settings don't leak to the next client.
         if not any(c.authed for c in state.clients):
@@ -1829,9 +2127,11 @@ async def on_cleanup(app: web.Application):
 
 
 def build_app(cfg: Config, ctl: InputController, custom_presets: list = None,
-              log_tail: dict = None) -> web.Application:
+              log_tail: dict = None, file_pull: dict = None) -> web.Application:
     if log_tail and not cfg.pin:
         sys.exit("ERROR: --log-tail-config requires --pin or ACCESS_PIN to be set")
+    if file_pull and not cfg.pin:
+        sys.exit("ERROR: --file-pull-config requires --pin or ACCESS_PIN to be set")
     app = web.Application()
     app["cfg"] = cfg
     app["ctl"] = ctl
@@ -1844,6 +2144,7 @@ def build_app(cfg: Config, ctl: InputController, custom_presets: list = None,
     state = State(cfg)
     state.custom_presets = custom_presets
     state.log_tail = log_tail or None
+    state.file_pull = file_pull or None
     app["state"] = state
 
     web_dir = Path(__file__).resolve().parent.parent / "web"
@@ -1856,6 +2157,7 @@ def build_app(cfg: Config, ctl: InputController, custom_presets: list = None,
     app.router.add_get("/app.apk", handle_apk)
     app.router.add_get("/ws", ws_handler)
     app.router.add_post("/notify", handle_notify)
+    app.router.add_get("/file", handle_file_get)  # B8: capability-gated file download
     if web_dir.is_dir():
         # Fallback static route for any other assets (css/js/images) the web
         # client ships. Registered last so the explicit routes above win.
@@ -1891,6 +2193,8 @@ def parse_args():
                    help="B7: enable laptop-to-phone clipboard readback; requires --pin")
     p.add_argument("--log-tail-config", default=None, metavar="PATH",
                    help="B9: JSON allowlist of local log files the phone may tail on demand; requires --pin")
+    p.add_argument("--file-pull-config", default=None, metavar="PATH",
+                   help="B8: JSON allowlist of exact local files the phone may download on demand; requires --pin")
     return p.parse_args()
 
 
@@ -1964,6 +2268,14 @@ def main():
         log_tail = load_log_tail_config(args.log_tail_config)
         log.info("log tail: %d file(s) enabled", len(log_tail))
 
+    # B8: PIN is mandatory; the loader never echoes configured paths
+    file_pull = None
+    if args.file_pull_config:
+        if not pin:
+            sys.exit("ERROR: --file-pull-config requires --pin or ACCESS_PIN to be set")
+        file_pull = load_file_pull_config(args.file_pull_config)
+        log.info("file pull: %d file(s) enabled", len(file_pull))
+
     ntfy = args.ntfy or os.environ.get("NTFY_URL") or None
     click = args.notify_click or os.environ.get("NOTIFY_CLICK_URL") or None
     if ntfy:
@@ -2010,7 +2322,7 @@ def main():
         log.warning("pynput unavailable - input will be a no-op; video streaming still works")
 
     ctl = InputController()
-    app = build_app(cfg, ctl, custom_presets, log_tail)
+    app = build_app(cfg, ctl, custom_presets, log_tail, file_pull)
 
     print_banner(cfg)
 
