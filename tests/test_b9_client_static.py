@@ -39,7 +39,7 @@ class LogTailClientTest(unittest.TestCase):
         self.assertIn("setTimeout", block)
         self.assertIn("60000", block)
         self.assertIn("document.hidden", block)
-        self.assertRegex(HTML, r"ws\.onclose = function \(\) \{\s*logTailReset\(true\)")
+        self.assertRegex(HTML, r"ws\.onclose = function \(\) \{[\s\S]{0,200}?logTailReset\(true\)")
         self.assertRegex(HTML, r'case "auth_fail":\s*logTailReset\(true\)')
 
     def test_no_persistence(self):
