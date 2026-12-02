@@ -114,6 +114,7 @@ Besides `/ws`, the server answers plain HTTP. The WebSocket tables above are unc
 | `GET /` and assets  | the web client                                                       |
 | `GET /ws`           | the WebSocket described above                                        |
 | `POST /notify`      | forward a one-line message to ntfy (only when `--ntfy` is set)       |
+| `GET /file`         | B8: capability-gated one-use file download (only when `--file-pull-config` is set) |
 
 ### Origin and Host rule for `/ws`
 
@@ -307,3 +308,94 @@ truncation. The snapshot is best effort, not a lossless tail. Text must be UTF-8
 control and bidi characters are returned as visible escapes (`\x1b`, `\u202e`). There is no
 watcher, polling, cache or subscription. Without the flag, no catalog is sent and `log_tail_get`
 is an unknown message type.
+
+## B8 File pull (opt-in, exact-file download)
+
+Enabled only when the server starts with `--file-pull-config PATH` (which requires a PIN). The
+config maps opaque IDs to **exact** local regular files, each with a safe display alias; the phone
+never supplies, sees, or can influence a path or basename. There is no directory browsing: the
+manifest is a finite list of pinned files, nothing is enumerated, and no filesystem work happens at
+startup beyond validating the config.
+
+Bytes are **never** sent over the WebSocket (that channel's binary frames are JPEG screen frames).
+A download is a two-step, capability-gated flow: name a file over the authenticated socket, receive a
+one-use token, then redeem that token once over a plain HTTP `GET /file`.
+
+### Step 1 - catalog (server to client, after auth, unicast)
+
+```
+{"t":"file_catalog","items":[{"id":"report","alias":"weekly-report.csv","size":null}]}
+```
+
+Presence of this message is the capability signal (old clients ignore it; new clients hide the File
+button until it arrives). An unauthenticated client never receives it. `alias` is the sanitized
+download name; no local path or basename is ever included. `size` is reserved and currently `null`
+(the real size is returned with the token).
+
+### Step 2 - mint a capability (client to server, exact keys only)
+
+```
+{"t":"file_pull_request","id":"report"}
+```
+
+Result, sent only to the requesting socket (never broadcast):
+
+```
+{"t":"file_pull_token","id":"report","token":"<opaque>","alias":"weekly-report.csv","size":12345,"ttl":15}
+{"t":"file_pull_result","ok":false,"code":"not_found"}
+```
+
+On success the server has already opened and identity-verified the file (same opened-handle
+discipline as B9: `O_NOFOLLOW`, pre/post `samestat`, realpath match) and is holding that exact file
+descriptor bound to the token. The token is high-entropy (~256 bits), single-use, and expires after
+`ttl` seconds (~15s). Failure codes are fixed: `invalid_request`, `not_found`, `rate_limited`,
+`busy`, `too_large`, `unavailable`. No path, OS error, or exception text is ever sent.
+
+### Step 3 - redeem (client to server, HTTP)
+
+```
+GET /file
+X-File-Token: <token>
+```
+
+The token travels in a request header, not the URL, so it stays out of browser history, the
+`Referer`, and access logs. The route is defended like `/ws` (Origin must match Host when present;
+Host must be an IP literal, `localhost`, this machine's name, or an `--allow-host` name) and
+additionally requires the redeeming peer IP to match the socket that minted the token. The capability
+value itself is the primary gate; these are defense in depth.
+
+On a valid, live, single-use token the server streams the already-verified descriptor (never
+`FileResponse` or sendfile-by-path, which would reopen by name and reintroduce a TOCTOU window) in
+<=64 KiB chunks, stopping at the size captured at mint even if the file has since grown. Response
+headers:
+
+```
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="<ascii>"; filename*=UTF-8''<alias>
+X-Content-Type-Options: nosniff
+Cache-Control: no-store
+Content-Security-Policy: default-src 'none'; sandbox
+Referrer-Policy: no-referrer
+```
+
+Any failure (missing/invalid/expired/replayed token, wrong peer, forbidden Host) returns a single
+fixed `403 forbidden` with no body detail, so a caller cannot distinguish "unknown file" from "not
+allowed" from "expired". The capability is invalidated on first use, on expiry, and when the minting
+socket disconnects; its held descriptor is closed at the same moment.
+
+### Limits and guarantees
+
+- At most 16 configured entries; 5 MiB hard global size cap (a per-entry `max_bytes` may lower it);
+  64 KiB stream buffer, so server memory is O(buffer), never the whole file.
+- One transfer (and one outstanding capability) at a time, globally; a second request gets `busy`.
+- One request per client per second (`rate_limited`).
+- Positive passive-type allowlist by extension (`.txt .log .csv .tsv .json .md .markdown .pdf .xlsx
+  .xls .docx .png .jpg .jpeg .webp .gif`). Active content (HTML, SVG, XML, JS, WASM) and executables
+  are rejected at startup and never served. Bytes always go out as `application/octet-stream` with a
+  forced attachment, so nothing renders inline from the app origin.
+- The manifest is operator-configured exact regular files only. The phone supplies no path, relative
+  path, glob, URL, UNC, or allowlist edit in any field; unknown JSON keys are rejected at startup.
+- The service worker (`web/sw.js`) excludes `/file` from its cache so downloaded bytes are never
+  persisted in Cache Storage on a secure-context origin (response headers alone cannot prevent that).
+- Without the flag, no catalog is sent, `file_pull_request` is an unknown message type, and `GET
+  /file` returns `404`.
