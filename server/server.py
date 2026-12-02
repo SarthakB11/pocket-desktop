@@ -1711,15 +1711,33 @@ def _probe_events_win32(need_procs: bool, need_titles: bool) -> dict:
         out["procs"] = names
     if need_titles:
         u32 = ctypes.windll.user32
-        titles = []
         cb_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        # Explicit prototypes: a 64-bit HWND must not be marshalled as a C int.
+        u32.EnumWindows.argtypes = [cb_t, wintypes.LPARAM]
+        u32.EnumWindows.restype = wintypes.BOOL
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+        u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
+        titles = []
+        state = {"err": False, "capped": False}
         buf = ctypes.create_unicode_buffer(257)
 
         def cb(hwnd, _):
-            if u32.IsWindowVisible(hwnd) and u32.GetWindowTextW(hwnd, buf, 257):
-                titles.append(buf.value[:256])
-            return len(titles) < 500
-        u32.EnumWindows(cb_t(cb), 0)
+            try:
+                if u32.IsWindowVisible(hwnd) and u32.GetWindowTextW(hwnd, buf, 257):
+                    titles.append(buf.value[:256])
+                if len(titles) >= 500:
+                    state["capped"] = True
+                    return False
+                return True
+            except Exception:
+                # ctypes would swallow this and stop with a partial list.
+                state["err"] = True
+                return False
+        ok = u32.EnumWindows(cb_t(cb), 0)
+        if state["err"] or not (ok or state["capped"]):
+            raise OSError  # unknown, never a partial list that could fire
         out["titles"] = titles
     return out
 
@@ -1881,7 +1899,9 @@ async def event_watch_loop(app: web.Application):
             await event_step(app, time.monotonic())
         except Exception as e:
             log.warning("event step failed: %s", type(e).__name__)
-            state.event_armed.clear()
+            state.event_armed.clear()  # fail closed, no notification
+            await broadcast_json(app, _event_catalog(state))  # clients stop showing Armed
+            continue  # parks on the wake event; re-arming restarts probing
         await asyncio.sleep(state.event_rules["poll"])
 
 
@@ -2020,6 +2040,24 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
         await safe_send_json(client, {"t": "error", "msg": "invalid json"})
         return
 
+    def preauth_over_cap() -> bool:
+        # Cap how many messages an unauthenticated peer gets to send us -
+        # otherwise they can stream junk at us indefinitely pre-auth.
+        client.preauth_count += 1
+        if client.preauth_count > 20:
+            log.warning("closing %s: too many pre-auth messages", client.peer)
+            return True
+        return False
+
+    if not isinstance(msg, dict):
+        # Valid JSON that is not an object (list, number, string, null...):
+        # fixed reply only, and it counts toward the same pre-auth cap.
+        if not client.authed and preauth_over_cap():
+            await safe_close(client)
+            return
+        await safe_send_json(client, {"t": "error", "msg": "invalid message"})
+        return
+
     t = msg.get("t")
 
     if t == "auth":
@@ -2027,12 +2065,8 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
         return
 
     if not client.authed:
-        # Ignore all input until a valid auth message arrives, but cap how
-        # many messages an unauthenticated peer gets to send us - otherwise
-        # they can stream junk at us indefinitely pre-auth with no limit.
-        client.preauth_count += 1
-        if client.preauth_count > 20:
-            log.warning("closing %s: too many pre-auth messages", client.peer)
+        # Ignore all input until a valid auth message arrives.
+        if preauth_over_cap():
             await safe_close(client)
         return
 
@@ -2200,10 +2234,11 @@ async def ws_handler(request: web.Request):
             if wmsg.type == aiohttp.WSMsgType.TEXT:
                 try:
                     await handle_text_message(app, client, wmsg.data)
-                except Exception as e:
+                except Exception:
                     # Never let one bad message kill the connection.
                     log.exception("error handling message from %s", client.peer)
-                    await safe_send_json(client, {"t": "error", "msg": str(e)})
+                    # Fixed text only: never echo exception text to the peer.
+                    await safe_send_json(client, {"t": "error", "msg": "bad request"})
             elif wmsg.type == aiohttp.WSMsgType.ERROR:
                 log.warning("ws error from %s: %s", client.peer, ws.exception())
             # BINARY frames are not part of the client->server protocol; ignore.
