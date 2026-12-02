@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Masked in-page PIN prompt.
 - Keep-screen-awake toggle (Screen Wake Lock; unavailable over plain HTTP, and not needed in the Android wrapper).
 - `tools/pd-notify` and `tools/pd-notify.cmd`: run a command and send one generic notification when it finishes, see `docs/NOTIFICATIONS.md`.
+- `--event-rules-config`: operator-defined, one-shot process-exit and window-title-state notification rules (Windows only) that the phone arms or disarms by id, see `docs/PROTOCOL.md`.
 - Collapsible soft-key row for agent CLIs (Enter, Esc, Tab, Shift+Tab, Ctrl+C, Up, Down, y, n, Continue), hidden while the phone keyboard is open. The web client grew by about 2.5 KB.
 - Lightweight `tests/` suite (stdlib `unittest`, run with `python -m unittest discover -s tests -t .`).
 - Phone notifications through ntfy: `POST /notify` on the server, `--ntfy` / `--notify-click` flags, see `docs/NOTIFICATIONS.md`.
