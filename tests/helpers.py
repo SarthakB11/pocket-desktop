@@ -42,8 +42,9 @@ def make_config(**overrides):
     return S.Config(**base)
 
 
-def make_app(ctl=None, log_tail=None, file_pull=None, **cfg_overrides):
+def make_app(ctl=None, log_tail=None, file_pull=None, event_rules=None, **cfg_overrides):
     """Build the real app with a fake controller. Capture is stubbed so no screen is needed."""
     S._grab_frame = lambda i: (_ for _ in ()).throw(RuntimeError("capture disabled in tests"))
     return S.build_app(make_config(**cfg_overrides), ctl or FakeController(),
-                       custom_presets=None, log_tail=log_tail, file_pull=file_pull)
+                       custom_presets=None, log_tail=log_tail, file_pull=file_pull,
+                       event_rules=event_rules)

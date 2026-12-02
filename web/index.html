@@ -594,14 +594,14 @@
       }
       
       /* ---------- B9 log tail panel ---------- */
-      #logPanel, #filePanel {
+      #logPanel, #filePanel, #evPanel {
         position: fixed;
         inset: 0;
         background: rgba(0, 0, 0, 0.75);
         z-index: 999;
         display: flex;
       }
-      #logPanel .panel, #filePanel .panel {
+      #logPanel .panel, #filePanel .panel, #evPanel .panel {
         width: 100%;
         max-width: 480px;
         max-height: 90vh;
@@ -612,9 +612,9 @@
         overflow-y: auto;
         color: #e8edf5;
       }
-      #logPanel h2, #filePanel h2 { margin: 0 0 12px 0; font-size: 18px; }
-      #logPanel .row, #filePanel .row { display: flex; gap: 8px; margin-bottom: 10px; }
-      #logPanel select, #logPanel button, #filePanel select, #filePanel button {
+      #logPanel h2, #filePanel h2, #evPanel h2 { margin: 0 0 12px 0; font-size: 18px; }
+      #logPanel .row, #filePanel .row, #evPanel .row { display: flex; gap: 8px; margin-bottom: 10px; }
+      #logPanel select, #logPanel button, #filePanel select, #filePanel button, #evPanel button {
         flex: 1;
         min-height: 44px;
         font-size: 15px;
@@ -623,7 +623,9 @@
         background: #1b2030;
         color: #e8edf5;
       }
-      #logPanel .status, #filePanel .status { font-size: 13px; color: #8993a6; min-height: 20px; margin-top: 8px; }
+      #logPanel .status, #filePanel .status, #evPanel .status { font-size: 13px; color: #8993a6; min-height: 20px; margin-top: 8px; }
+      #evPanel .row span { flex: 2; align-self: center; }
+      #evPanel button[aria-pressed="true"] { background: #2b5cd8; }
       #logPanel pre {
         margin: 10px 0 0 0;
         padding: 10px;
@@ -1013,6 +1015,7 @@
           <button class="dockbtn hidden" id="dkTransfer" aria-label="Text and clipboard">&#128203;</button>
           <button class="dockbtn hidden" id="dkLog" aria-label="Log tail">Log</button>
           <button class="dockbtn hidden" id="dkFile" aria-label="Download file">File</button>
+          <button class="dockbtn hidden" id="dkEvt" aria-label="Event notifications">Evt</button>
           <button class="dockbtn" id="dkSet" aria-label="Settings">&#9881;</button>
         </div>
       </div>
@@ -1065,6 +1068,15 @@
         </div>
         <div class="status" id="logStatus" role="status" aria-live="polite"></div>
         <pre id="logOut" aria-label="Log snapshot"></pre>
+      </div>
+    </div>
+
+    <div id="evPanel" class="hidden" role="dialog" aria-label="Event notifications">
+      <div class="panel">
+        <h2>Event notifications</h2>
+        <div id="evList"></div>
+        <div class="status" id="evStatus" role="status" aria-live="polite"></div>
+        <div class="row"><button id="evClose" type="button">Close</button></div>
       </div>
     </div>
 
@@ -1352,6 +1364,7 @@
             fcRelease();
             logTailReset(true);
             fileReset(true);
+            evReset();
             stopWatchdog();
             clearMods();
             setStatus("disconnected");
@@ -1583,6 +1596,15 @@
             case "log_tail_result":
               logTailResult(msg);
               break;
+            case "event_rules":
+              evCatalog(msg.items);
+              break;
+            case "event_arm_result":
+              evStatus.textContent = EV_MSGS[msg.code] || "Request failed.";
+              break;
+            case "event_fired":
+              evStatus.textContent = (typeof msg.label === "string" ? msg.label : "Rule") + ": fired.";
+              break;
             case "file_catalog":
               fileCatalog(msg.items);
               break;
@@ -1595,6 +1617,7 @@
             case "auth_fail":
               logTailReset(true);
               fileReset(true);
+              evReset();
               authed = false;
               authFailCount++;
               clearStoredPin();
@@ -3063,6 +3086,59 @@
           b7Caps = { sendText: false, clipboardRead: false };
           originalForceReconnect();
         };
+
+        /* B11 event rules: arm or disarm operator-defined ids only; server text via textContent. */
+        var dkEvt = document.getElementById("dkEvt");
+        var evPanel = document.getElementById("evPanel");
+        var evList = document.getElementById("evList");
+        var evStatus = document.getElementById("evStatus");
+        var EV_MSGS = {
+          ok: "Done.",
+          already: "Already in that state.",
+          not_available: "Not available right now.",
+          rate: "Too fast, wait a second.",
+          busy: "Busy, try again.",
+          unknown_id: "Unknown rule.",
+          invalid_request: "Invalid request.",
+        };
+        function evReset() {
+          evList.textContent = "";
+          evStatus.textContent = "";
+          evPanel.classList.add("hidden");
+          dkEvt.classList.add("hidden");
+        }
+        function evCatalog(items) {
+          evList.textContent = "";
+          if (!Array.isArray(items) || !items.length) {
+            dkEvt.classList.add("hidden");
+            return;
+          }
+          items.forEach(function (it) {
+            if (!it || typeof it.id !== "string" || typeof it.label !== "string") return;
+            var row = document.createElement("div");
+            row.className = "row";
+            var name = document.createElement("span");
+            name.textContent = it.label;
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.setAttribute("aria-pressed", it.armed === true ? "true" : "false");
+            btn.textContent = it.armed === true ? "Armed" : "Off";
+            btn.addEventListener("click", function () {
+              evStatus.textContent = "Sending…";
+              sendJSON({ t: "event_arm", id: it.id, on: it.armed !== true });
+            });
+            row.appendChild(name);
+            row.appendChild(btn);
+            evList.appendChild(row);
+          });
+          if (evList.children.length) dkEvt.classList.remove("hidden");
+        }
+        dkEvt.addEventListener("click", function () {
+          evPanel.classList.remove("hidden");
+        });
+        document.getElementById("evClose").addEventListener("click", function () {
+          evPanel.classList.add("hidden");
+        });
 
         /* =========================================================================
          * B9 log tail: manual snapshots only. Server text goes to textContent

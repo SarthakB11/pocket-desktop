@@ -160,6 +160,7 @@ class ClientRecord:
     last_log_tail: float = 0.0      # B9: timestamp of last log_tail_get for rate limit
     last_prev_window: float = 0.0   # B6: timestamp of last prev_window for rate limit
     last_file_pull: float = 0.0     # B8: timestamp of last file_pull_request for rate limit
+    last_event_arm: float = 0.0     # B11: timestamp of last event_arm for rate limit
 
 
 class State:
@@ -200,6 +201,15 @@ class State:
         self.log_tail_lock = asyncio.Lock()  # B9: one log read at a time, globally
         self.file_pull = None         # B8: {id: {"alias", "path", "max_bytes"}} startup config, None when disabled
         self.file_slot = None         # B8: the single outstanding/in-flight capability (holds the open fd), None when idle
+        self.event_rules = None       # B11: {poll, ttl, rules} from startup config, None when disabled
+        self.event_armed = {}         # B11: server-wide armed rules {id: {base, strikes, expires}}, never persisted
+        self.event_wake = asyncio.Event()
+        self.event_task = None
+        self.event_arm_lock = asyncio.Lock()
+        self.event_unknown = 0
+        self.event_tokens = EVENT_BURST
+        self.event_stamp = time.monotonic()
+        self.event_hour = []
 
 
 NOTIFY_BURST = 5          # token bucket: burst size, refilled at 1 token/s
@@ -1651,6 +1661,272 @@ def _file_route_forbidden(request: web.Request) -> Optional[str]:
 # ==========================================================================
 # Stream parameter updates ({"t":"q", ...})
 # ==========================================================================
+# ==========================================================================
+# B11 event rules - Windows-only, operator-defined, one-shot rules. The phone
+# only arms/disarms configured ids; outputs are the operator label + fixed suffix.
+# ==========================================================================
+EVENT_MAX_RULES = 8
+EVENT_BURST = 3            # notification burst, refilled at 1 per 60 s
+EVENT_HOURLY = 20          # hard cap per rolling hour
+EVENT_PROBE_TIMEOUT = 2.0  # seconds
+EVENT_MAX_UNKNOWN = 3      # consecutive unknown polls before everything disarms
+EVENT_SUFFIX = {"process": "process exited", "window": "window state changed"}
+_EVENT_ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+
+
+def _probe_events_unsupported(need_procs: bool, need_titles: bool) -> dict:
+    raise NotImplementedError
+
+
+def _probe_events_win32(need_procs: bool, need_titles: bool) -> dict:
+    """Stdlib ctypes probe: <=4096 lowercased image names, <=500 visible titles of <=256 chars."""
+    import ctypes
+    from ctypes import wintypes
+    out = {}
+    if need_procs:
+        class PE32(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                        ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                        ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                        ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                        ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PE32)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            raise OSError
+        names = set()
+        try:
+            pe = PE32()
+            pe.dwSize = ctypes.sizeof(PE32)
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok and len(names) < 4096:
+                names.add(pe.szExeFile.lower())
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(snap)
+        out["procs"] = names
+    if need_titles:
+        u32 = ctypes.windll.user32
+        titles = []
+        cb_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        buf = ctypes.create_unicode_buffer(257)
+
+        def cb(hwnd, _):
+            if u32.IsWindowVisible(hwnd) and u32.GetWindowTextW(hwnd, buf, 257):
+                titles.append(buf.value[:256])
+            return len(titles) < 500
+        u32.EnumWindows(cb_t(cb), 0)
+        out["titles"] = titles
+    return out
+
+
+_probe_events = _probe_events_win32 if sys.platform == "win32" else _probe_events_unsupported
+
+
+def _event_fold(s: str) -> str:
+    return unicodedata.normalize("NFC", s).casefold()
+
+
+def load_event_rules_config(path: str) -> dict:
+    """Strict startup-only loader. Exit messages name an index or id, never a value."""
+    if _probe_events is _probe_events_unsupported:
+        sys.exit("ERROR: --event-rules-config needs a Windows server")
+    try:
+        cfg_path = Path(path)
+        if not cfg_path.is_file() or cfg_path.stat().st_size > LOG_TAIL_MAX_CONFIG:
+            sys.exit("ERROR: --event-rules-config must be a regular file of at most 64 KiB")
+        doc = json.loads(cfg_path.read_bytes().decode("utf-8"),
+                         object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_nan_inf)
+    except (OSError, ValueError):  # includes UnicodeDecodeError
+        sys.exit("ERROR: --event-rules-config is unreadable, not UTF-8 or not valid JSON")
+    opt = {"poll_seconds", "max_armed_minutes"}
+    if not isinstance(doc, dict) or doc.get("version") != 1 or not ({"version", "rules"} <= set(doc) <= {"version", "rules"} | opt):
+        sys.exit("ERROR: --event-rules-config must be an object with version 1 and rules")
+    poll, mins = doc.get("poll_seconds", 5), doc.get("max_armed_minutes", 720)
+    if type(poll) is not int or not (2 <= poll <= 60):
+        sys.exit("ERROR: --event-rules-config poll_seconds must be 2-60")
+    if type(mins) is not int or not (1 <= mins <= 1440):
+        sys.exit("ERROR: --event-rules-config max_armed_minutes must be 1-1440")
+    rules = doc["rules"]
+    if not isinstance(rules, list) or not (1 <= len(rules) <= EVENT_MAX_RULES):
+        sys.exit("ERROR: --event-rules-config rules must have 1-8 entries")
+    out = {}
+    for idx, e in enumerate(rules):
+        if not isinstance(e, dict) or e.get("kind") not in EVENT_SUFFIX:
+            sys.exit(f"ERROR: --event-rules-config entry {idx} kind invalid")
+        kind = e["kind"]
+        keys = {"id", "label", "kind"} | ({"image"} if kind == "process" else {"title_contains", "fire_on"})
+        if set(e) != keys:
+            sys.exit(f"ERROR: --event-rules-config entry {idx} has wrong keys")
+        rid, label = e["id"], e["label"]
+        if not isinstance(rid, str) or not _EVENT_ID_RE.fullmatch(rid):
+            sys.exit(f"ERROR: --event-rules-config entry {idx} id invalid")
+        if rid in out:
+            sys.exit(f"ERROR: --event-rules-config duplicate id {rid}")
+        if not isinstance(label, str) or not (1 <= len(label.strip()) <= 40) or not _log_tail_label_ok(label.strip()):
+            sys.exit(f"ERROR: --event-rules-config {rid}: label invalid")
+        r = {"label": label.strip(), "kind": kind}
+        if kind == "process":
+            img = e["image"]
+            if (not isinstance(img, str) or not re.fullmatch(r"[A-Za-z0-9._ -]{1,64}", img)
+                    or not img.lower().endswith((".exe", ".com"))):
+                sys.exit(f"ERROR: --event-rules-config {rid}: image invalid")
+            r["image"] = img.lower()
+        else:
+            tc, fire = e["title_contains"], e["fire_on"]
+            if (not isinstance(tc, str) or not (3 <= len(tc.strip()) and len(tc) <= 64)
+                    or not _log_tail_label_ok(tc) or fire not in ("match_ends", "match_starts")):
+                sys.exit(f"ERROR: --event-rules-config {rid}: window rule invalid")
+            r["needle"], r["fire_on"] = _event_fold(tc), fire
+        out[rid] = r
+    if Path(__file__).resolve().parent.parent / "web" in Path(os.path.realpath(path)).parents:
+        sys.exit("ERROR: --event-rules-config must not be under web/")
+    return {"poll": poll, "ttl": mins * 60, "rules": out}
+
+
+def _event_catalog(state: "State") -> dict:
+    return {"t": "event_rules", "items": [
+        {"id": k, "label": v["label"], "kind": v["kind"], "armed": k in state.event_armed}
+        for k, v in state.event_rules["rules"].items()]}
+
+
+async def send_event_rules_catalog(app: web.Application, client: ClientRecord):
+    if app["state"].event_rules:
+        await safe_send_json(client, _event_catalog(app["state"]))
+
+
+async def _event_probe(state: "State", rids) -> Optional[dict]:
+    """One bounded probe for the kinds needed. None = unknown."""
+    kinds = {state.event_rules["rules"][r]["kind"] for r in rids}
+    want_p, want_t = "process" in kinds, "window" in kinds
+    try:
+        res = await asyncio.wait_for(asyncio.to_thread(_probe_events, want_p, want_t), EVENT_PROBE_TIMEOUT)
+        if (want_p and not (isinstance(res.get("procs"), set) and res["procs"])) or \
+                (want_t and not (isinstance(res.get("titles"), list) and res["titles"])):
+            return None  # empty = locked/disconnected session: unknown, never a flip
+        return res
+    except Exception as e:
+        log.warning("event probe failed: %s", type(e).__name__)  # class only
+        return None
+
+
+def _event_observe(rule: dict, res: dict) -> bool:
+    if rule["kind"] == "process":
+        return rule["image"] in res["procs"]
+    return any(rule["needle"] in _event_fold(t) for t in res["titles"] if isinstance(t, str))
+
+
+async def event_notify(app: web.Application, label: str, suffix: str):
+    """Global caps: burst 3 (refill 1/min), 20 per rolling hour."""
+    state: State = app["state"]
+    now = time.monotonic()
+    state.event_tokens = min(EVENT_BURST, state.event_tokens + (now - state.event_stamp) / 60.0)
+    state.event_stamp = now
+    state.event_hour = [t for t in state.event_hour if now - t < 3600.0]
+    if state.event_tokens < 1 or len(state.event_hour) >= EVENT_HOURLY:
+        log.warning("event notification dropped (rate cap)")
+        return
+    state.event_tokens -= 1
+    state.event_hour.append(now)
+    if app["cfg"].ntfy and state.http:
+        await _send_ntfy(app, f"{label}: {suffix}")
+
+
+async def event_step(app: web.Application, now: float):
+    """One poll. `now` is injected so tests drive time."""
+    state: State = app["state"]
+    changed = False
+    for rid in [r for r, a in state.event_armed.items() if now >= a["expires"]]:
+        del state.event_armed[rid]
+        changed = True
+    if state.event_armed:
+        res = await _event_probe(state, list(state.event_armed))
+        if res is None:
+            state.event_unknown += 1
+            for a in state.event_armed.values():
+                a["strikes"] = 0
+            if state.event_unknown >= EVENT_MAX_UNKNOWN:
+                state.event_armed.clear()
+                state.event_unknown = 0
+                changed = True
+        else:
+            state.event_unknown = 0
+            fired = []
+            for rid, a in state.event_armed.items():
+                a["strikes"] = a["strikes"] + 1 if _event_observe(state.event_rules["rules"][rid], res) != a["base"] else 0
+                if a["strikes"] >= 2:
+                    fired.append(rid)
+            for rid in fired:
+                del state.event_armed[rid]
+                rule = state.event_rules["rules"][rid]
+                await broadcast_json(app, {"t": "event_fired", "id": rid, "label": rule["label"]})
+                await event_notify(app, rule["label"], EVENT_SUFFIX[rule["kind"]])
+                changed = True
+    if changed:
+        await broadcast_json(app, _event_catalog(state))
+
+
+async def event_watch_loop(app: web.Application):
+    state: State = app["state"]
+    while not state.stop_event.is_set():
+        if not state.event_armed:
+            state.event_wake.clear()  # parked: no timers, no probes
+            await state.event_wake.wait()
+            continue
+        try:
+            await event_step(app, time.monotonic())
+        except Exception as e:
+            log.warning("event step failed: %s", type(e).__name__)
+            state.event_armed.clear()
+        await asyncio.sleep(state.event_rules["poll"])
+
+
+async def handle_event_arm(app: web.Application, client: ClientRecord, msg: dict):
+    state: State = app["state"]
+
+    async def reply(ok, code, rid=None):
+        r = {"t": "event_arm_result", "ok": ok, "code": code}
+        if rid:
+            r["id"] = rid  # only ever a configured id, never client input
+        await safe_send_json(client, r)
+
+    rid, on = msg.get("id"), msg.get("on")
+    if (set(msg) != {"t", "id", "on"} or type(on) is not bool or not isinstance(rid, str)
+            or not _EVENT_ID_RE.fullmatch(rid)):
+        return await reply(False, "invalid_request")
+    now = time.monotonic()
+    if now - client.last_event_arm < 1.0:
+        return await reply(False, "rate")
+    client.last_event_arm = now
+    rule = state.event_rules["rules"].get(rid)
+    if rule is None:
+        return await reply(False, "unknown_id")
+    if (rid in state.event_armed) == on:
+        return await reply(False, "already")
+    if not on:
+        del state.event_armed[rid]
+    else:
+        if state.event_arm_lock.locked():
+            return await reply(False, "busy")
+        async with state.event_arm_lock:
+            res = await _event_probe(state, [rid])
+            if res is None or rid in state.event_armed:
+                return await reply(False, "not_available")
+            seen = _event_observe(rule, res)
+            if seen != (rule["kind"] == "process" or rule["fire_on"] == "match_ends"):
+                return await reply(False, "not_available")  # baseline must be the opposite of fire_on
+            state.event_armed[rid] = {"base": seen, "strikes": 0, "expires": time.monotonic() + state.event_rules["ttl"]}
+        if state.event_task is None or state.event_task.done():
+            state.event_task = asyncio.get_running_loop().create_task(event_watch_loop(app))
+        state.event_wake.set()
+    await reply(True, "ok", rid)
+    await broadcast_json(app, _event_catalog(state))
+
+
 def update_stream_params(app: web.Application, msg: dict):
     state: State = app["state"]
     if msg.get("width"):
@@ -1711,6 +1987,7 @@ async def handle_auth(app: web.Application, client: ClientRecord, msg: dict):
         await send_b7_capabilities(app, client)
         await send_log_tail_catalog(app, client)  # B9
         await send_file_pull_catalog(app, client)  # B8
+        await send_event_rules_catalog(app, client)  # B11
         # B4: Send custom presets list after successful auth
         if state.custom_presets:
             items = [{"id": p["id"], "label": p["label"]} for p in state.custom_presets]
@@ -1814,6 +2091,9 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
     elif t == "file_pull_request" and state.file_pull:
         # B8: mint a one-use download capability, unicast to the requester only
         await handle_file_pull_request(app, client, msg)
+    elif t == "event_arm" and state.event_rules:
+        # B11: arm/disarm a configured rule id; the only phone-controlled input
+        await handle_event_arm(app, client, msg)
     else:
         await safe_send_json(client, {"t": "error", "msg": f"unknown message type: {t!r}"})
 
@@ -2119,19 +2399,21 @@ async def on_cleanup(app: web.Application):
         t.cancel()
     if state.http:
         await state.http.close()
-    task = state.capture_task
-    if task:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+    for task in (state.capture_task, state.event_task):
+        if task:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 def build_app(cfg: Config, ctl: InputController, custom_presets: list = None,
-              log_tail: dict = None, file_pull: dict = None) -> web.Application:
+              log_tail: dict = None, file_pull: dict = None, event_rules: dict = None) -> web.Application:
     if log_tail and not cfg.pin:
         sys.exit("ERROR: --log-tail-config requires --pin or ACCESS_PIN to be set")
     if file_pull and not cfg.pin:
         sys.exit("ERROR: --file-pull-config requires --pin or ACCESS_PIN to be set")
+    if event_rules and not cfg.pin:
+        sys.exit("ERROR: --event-rules-config requires --pin or ACCESS_PIN to be set")
     app = web.Application()
     app["cfg"] = cfg
     app["ctl"] = ctl
@@ -2145,6 +2427,7 @@ def build_app(cfg: Config, ctl: InputController, custom_presets: list = None,
     state.custom_presets = custom_presets
     state.log_tail = log_tail or None
     state.file_pull = file_pull or None
+    state.event_rules = event_rules or None
     app["state"] = state
 
     web_dir = Path(__file__).resolve().parent.parent / "web"
@@ -2195,6 +2478,8 @@ def parse_args():
                    help="B9: JSON allowlist of local log files the phone may tail on demand; requires --pin")
     p.add_argument("--file-pull-config", default=None, metavar="PATH",
                    help="B8: JSON allowlist of exact local files the phone may download on demand; requires --pin")
+    p.add_argument("--event-rules-config", default=None, metavar="PATH",
+                   help="B11: JSON allowlist of one-shot process/window event rules the phone may arm (Windows only); requires --pin")
     return p.parse_args()
 
 
@@ -2276,6 +2561,14 @@ def main():
         file_pull = load_file_pull_config(args.file_pull_config)
         log.info("file pull: %d file(s) enabled", len(file_pull))
 
+    # B11: PIN is mandatory; the loader never echoes configured values
+    event_rules = None
+    if args.event_rules_config:
+        if not pin:
+            sys.exit("ERROR: --event-rules-config requires --pin or ACCESS_PIN to be set")
+        event_rules = load_event_rules_config(args.event_rules_config)
+        log.info("event rules: %d", len(event_rules["rules"]))
+
     ntfy = args.ntfy or os.environ.get("NTFY_URL") or None
     click = args.notify_click or os.environ.get("NOTIFY_CLICK_URL") or None
     if ntfy:
@@ -2322,7 +2615,7 @@ def main():
         log.warning("pynput unavailable - input will be a no-op; video streaming still works")
 
     ctl = InputController()
-    app = build_app(cfg, ctl, custom_presets, log_tail, file_pull)
+    app = build_app(cfg, ctl, custom_presets, log_tail, file_pull, event_rules)
 
     print_banner(cfg)
 
