@@ -356,6 +356,69 @@ What it could not tell me:
 Order of work: B1 and B3 first (smallest, highest daily payoff), then B10, B4 and B7, then B2 and
 B9, then B5, B6 and B8. B11 only if B1 turns out not to be enough.
 
+### 5.1 Three-month aggregate insights (round 2)
+
+A second pass over roughly the last 92 days, read-only, run from WSL with access to the Windows
+user profile. Only counts and categories were kept: no file names, paths, hosts, command arguments,
+commit messages or contents are recorded here. Numbers are approximate.
+
+What changed since the first pass: the Windows side is now visible. That adds a PowerShell history
+(about 3.0k lines, larger than the 1.6k-line WSL bash history), the Windows "recent files" list, and
+a view of which Windows apps are installed. It still cannot show window usage or when things ran,
+because neither shell history has timestamps.
+
+**Profile**
+
+- **Two shells, not one.** Of about 4.6k history lines, roughly a third are WSL bash and two thirds
+  PowerShell. PowerShell is dominated by Python (about 23%), `cd` (20%), `git` (9%), agent CLIs
+  (6%), `docker` (5%) and virtualenv activation; it also launches local web dev servers (Streamlit
+  and uvicorn, about 115 lines) and hops into WSL (about 80 lines). In WSL bash, agent CLIs are
+  about 29% of lines (including one personal alias), then `cd` and `npm`.
+- **Agents run long and often unattended.** About 260 Claude Code session files over 11 projects and
+  125 Kiro sessions in the window, some of which ran for hours and one that sat waiting for a
+  human decision for about a week without anyone noticing. That last case is the strongest
+  evidence in this document that "an agent needs me" is the notification that matters most.
+- **Commits.** About 474 in 92 days on 41 active days across 15 active repositories; the top three
+  hold about two thirds. Volume was uneven: about 423 in September and October, about 51 since
+  (one project dominated recently). Time of day: evening 37%, morning 31%, afternoon 23%, overnight
+  9%. Wednesday and Thursday together are 46%; weekends are 22%.
+- **Changed files by type:** Python (about 870), Markdown (about 530), TypeScript (about 260), then
+  JSON, PHP and HTML.
+- **WSL file churn is data-shaped.** About 273k files modified in the window: JSON about 50%, CSV
+  15%, Python 6%, PHP 6%, logs 5.5%, Go 4.5%. One top-level directory holds about 60% of them. This is
+  batch data work, not hand-edited code.
+- **Windows deliverables** (recent files): spreadsheets (about 20), archives (about 20), PDFs (17),
+  HTML pages (16), Markdown (13), CSV (10), Word (4).
+- **Tooling present:** Docker, Tailscale, Zoom and VS Code on Windows; Docker, Playwright, several
+  agent CLIs, Go, Java, LaTeX and Pandoc in WSL. `tmux` is installed but barely used (9 history
+  lines, no live sessions) and there are no cron jobs, so nothing is scheduled; work is started by
+  hand.
+- WSL gets about 7 GB of RAM and was repeatedly tight, so the "stay cheap" rule stands.
+
+**Corrections to the first pass**
+
+- B6 was justified partly by "different tmux contexts". The data does not support tmux as a
+  workflow. B6-Lite (previous window) is still reasonable, but it is a window-switching feature, not
+  a tmux one.
+- B1 was built as a bash wrapper plus a `.cmd`. Since PowerShell is the bigger shell, the wrapper
+  must be checked from a PowerShell prompt with a virtualenv active (B12).
+- B8 allows `.xlsx`, `.pdf`, `.csv`, `.docx` and images. Archives and HTML show up in recent files
+  but stay excluded on purpose: HTML is active content on the app origin, and archives would
+  usually exceed the 5 MiB cap. No change.
+
+**New candidates**
+
+| Rank | Feature | Evidence | Effort | Lightweight impact |
+| --- | --- | --- | --- | --- |
+| B12 | **PowerShell-native `pd-notify`**: verify and, if needed, add a `pd-notify.ps1` or a documented one-line function so a finished command sends one notification from PowerShell, with a virtualenv active | PowerShell is two thirds of shell history; Python is its top command | S | No server change; one small script |
+| B13 | **"Agent is waiting" event-rule recipe**: document and test a B11 `window` rule that fires when an agent terminal's title flips to its waiting or approval state; no new code if the title signal exists, otherwise a small title hint | Long unattended agent sessions; one stalled about a week | S | Reuses B11; zero cost while disarmed |
+| B14 | **Local port watch** (extends B11): an operator-listed set of loopback TCP ports that the server probes only while armed, notifying once when one stops answering | About 115 launches of local web dev servers and about 170 Docker commands | M | Bounded polling while armed only; no new dependency; the phone sees an id and a label, never the port number |
+
+Order of work: B13 and B12 first (smallest, highest payoff), then B14. None of these changes the
+single-file client or adds a dependency, and none is built yet; each needs its own plan review
+before code, as the earlier rounds did. Real-device checks (Windows, phone, ntfy) are still open
+for everything in Tier B.
+
 ## Sources
 
 - MDN, [Service Worker API](https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API)
