@@ -91,6 +91,10 @@ PD_LABEL=nightly tools/pd-notify ./train.sh
 The message holds only the status, exit code, duration and the optional `PD_LABEL` (40 characters at most),
 for example `nightly: Done: exit 0 in 12m 3s`. It never contains the command line, paths, environment
 values or output. If the notification cannot be sent, the wrapped command's exit code is unchanged.
+PowerShell: `pd-notify` resolves to `pd-notify.cmd` when `tools` is on `PATH` (the extensionless script is not
+used), exit codes are kept, and an activated virtualenv changes nothing because it only edits `PATH`. A wrapped
+`.cmd` or `.bat` command such as `npm` is started with `call`, so it still returns and notifies.
+
 The wrapper needs `curl` (`curl.exe` ships with current Windows) and gives up after 5 seconds.
 
 Where it sends:

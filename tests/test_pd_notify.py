@@ -269,6 +269,17 @@ class PdNotifyCmdStructureTest(unittest.TestCase):
                 # the URL may feed curl's stdin (before the pipe), never its arguments
                 self.assertNotIn("%NTFY_URL%", line.split("|")[-1])
 
+    def test_batch_commands_are_started_with_call_and_others_are_not(self):
+        # Without call, a wrapped npm.cmd never returns to the wrapper: no notification.
+        # call re-parses % and ^ in arguments, so executables must keep the plain path.
+        wrap = self.text.split("\n:say\n", 1)[0]
+        self.assertIn("if defined PD_CALL (call %*) else (%*)", wrap)
+        for ext in (".cmd", ".bat"):
+            self.assertIn('if /i "%~x1"=="' + ext + '" set "PD_CALL=1"', wrap)
+        self.assertEqual(wrap.count("call %*"), 1)
+        # exactly one other place runs the wrapped command, and it is the plain form
+        self.assertEqual(wrap.count("(%*)"), 1)
+
     def test_say_mode_structure(self):
         body = self.text.split("\n:say\n", 1)[1]
         self.assertNotIn("exit /b 2", body)           # exit 2 can block an agent hook

@@ -18,7 +18,19 @@ if "%~1"=="" (
 set "PD_T0="
 for /f %%t in ('powershell -NoProfile -Command "[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()"') do set "PD_T0=%%t"
 
-%*
+rem A wrapped batch file (npm.cmd, npx.cmd) must be started with call or it never returns here
+rem and no notification is sent. call re-parses % and ^ in arguments, so use it only for them.
+set "PD_CALL="
+set "PD_DONE="
+if /i "%~x1"==".cmd" set "PD_CALL=1"
+if /i "%~x1"==".bat" set "PD_CALL=1"
+if not defined PD_CALL for /f "delims=" %%p in ('where "%~1" 2^>nul') do if not defined PD_DONE (
+  if /i "%%~xp"==".exe" set "PD_DONE=1"
+  if /i "%%~xp"==".com" set "PD_DONE=1"
+  if /i "%%~xp"==".bat" set "PD_DONE=1" & set "PD_CALL=1"
+  if /i "%%~xp"==".cmd" set "PD_DONE=1" & set "PD_CALL=1"
+)
+if defined PD_CALL (call %*) else (%*)
 set "PD_RC=%ERRORLEVEL%"
 
 set "PD_T1="

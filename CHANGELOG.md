@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `pd-notify.cmd` never notified when the wrapped command was itself a batch file (`npm`, `npx` and other `.cmd` shims) because control did not return to the wrapper. Batch targets are now started with `call`; executables keep the plain path so `%` and `^` in their arguments are unchanged.
 - `docs/NOTIFICATIONS.md` suggested a `127.0.0.1` `/notify` hook that cannot reach the server from WSL2 in NAT mode; the hook recipe now uses `pd-notify` with `NTFY_URL`.
 - Rotation flip when the on-screen keyboard opened, stale rotate-button state, and wrong layout height in the rotated view.
 - Hidden keyboard input now has an accessible name.
