@@ -411,11 +411,11 @@ because neither shell history has timestamps.
 | Rank | Feature | Evidence | Effort | Lightweight impact |
 | --- | --- | --- | --- | --- |
 | B12 | **PowerShell-native `pd-notify`**: verify and, if needed, add a `pd-notify.ps1` or a documented one-line function so a finished command sends one notification from PowerShell, with a virtualenv active | PowerShell is two thirds of shell history; Python is its top command | S | No server change; one small script |
-| B13 | **"Agent is waiting" event-rule recipe**: document and test a B11 `window` rule that fires when an agent terminal's title flips to its waiting or approval state; no new code if the title signal exists, otherwise a small title hint | Long unattended agent sessions; one stalled about a week | S | Reuses B11; zero cost while disarmed |
+| B13 | ~~**"Agent is waiting" event-rule recipe**~~ **SHIPPED as B13-Lite, redirected** from a B11 window-title rule (a terminal window reports only its selected tab's title, and a WSL agent's title is unverified) to the agent's own hook: `pd-notify --say TEXT` sends one fixed text, never the hook payload, with a per-text cooldown; documented `Notification`, `Stop` and `StopFailure` hooks; fixed the NOTIFICATIONS hook example that could not work from WSL | Long unattended agent sessions; one stalled about a week | S | No server or client change |
 | B14 | **Local port watch** (extends B11): an operator-listed set of loopback TCP ports that the server probes only while armed, notifying once when one stops answering | About 115 launches of local web dev servers and about 170 Docker commands | M | Bounded polling while armed only; no new dependency; the phone sees an id and a label, never the port number |
 
 Order of work: B13 and B12 first (smallest, highest payoff), then B14. None of these changes the
-single-file client or adds a dependency, and none is built yet; each needs its own plan review
+single-file client or adds a dependency; B13 is built (see above), B12 and B14 are not; each needs its own plan review
 before code, as the earlier rounds did. Real-device checks (Windows, phone, ntfy) are still open
 for everything in Tier B.
 

@@ -34,26 +34,49 @@ Any command can notify when it ends:
 make build; curl -s -H "X-Notify: 1" -d "Build finished: exit $?" http://127.0.0.1:8765/notify
 ```
 
-For Claude Code, add a `Stop` hook in `~/.claude/settings.json`:
+For an agent that runs in WSL, use the wrapper below with `NTFY_URL`; the `127.0.0.1` form above works
+only from a native Windows shell (or with WSL mirrored networking), see the WSL note further down.
+
+## Agent hooks: "Claude needs you"
+
+`pd-notify --say TEXT` sends one fixed text and runs nothing, which is what a hook needs. Add hooks in
+`~/.claude/settings.json` (WSL: set `NTFY_URL` in the environment Claude Code runs in):
 
 ```json
 {
   "hooks": {
+    "Notification": [
+      {"matcher": "permission_prompt", "hooks": [{"type": "command", "command": "pd-notify --say 'Claude needs approval'"}]},
+      {"matcher": "idle_prompt", "hooks": [{"type": "command", "command": "pd-notify --say 'Claude is waiting'"}]}
+    ],
     "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "curl -s -H 'X-Notify: 1' -d 'Claude is done' http://127.0.0.1:8765/notify"
-          }
-        ]
-      }
+      {"hooks": [{"type": "command", "command": "pd-notify --say 'Claude is done'"}]}
+    ],
+    "StopFailure": [
+      {"hooks": [{"type": "command", "command": "pd-notify --say 'Claude failed'"}]}
     ]
   }
 }
 ```
 
-Check the hook format against your Claude Code version. Hooks run on the laptop, so `127.0.0.1` is correct.
+Put `pd-notify` on your `PATH` or use its full path. On native Windows use `pd-notify.cmd --say "Claude is done"`.
+Check the event and matcher names against your Claude Code version: they are Claude Code's, not this
+project's, and which situations raise `Notification` is decided by Claude Code.
+
+What `--say` guarantees:
+
+- The notification is exactly the text you wrote: at most 40 bytes, no control or bidi characters,
+  otherwise it is refused (exit 1, nothing sent). Avoid quotes in the text.
+- The hook's own input (the JSON Claude Code writes to stdin, which can hold prompts, file names and tool
+  names) is never read. A different text per project is something you write by hand; nothing is derived
+  from the working directory.
+- The same text is sent at most once per `PD_COOLDOWN` seconds (default 60, `0` disables), so a hook that
+  fires repeatedly while one prompt waits does not flood the phone. The cooldown is remembered in a small
+  file in your temp directory that holds only a timestamp, and only after a send succeeded.
+- If ntfy is unreachable, curl is missing or the temp directory is not writable, it exits 0 quietly.
+  Errors in the text or arguments exit 1, never 2, because a hook that exits 2 can block the agent.
+
+A crashed or killed agent runs no hook, so it sends nothing; the event rules below cover process exits.
 
 ## Command-finished wrapper
 

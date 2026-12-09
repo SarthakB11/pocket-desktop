@@ -116,6 +116,136 @@ class PdNotifyPosixTest(unittest.TestCase):
         self.assertEqual(rc, 130)
         self.assertIn("exit 130", ep.hits[0][2])
 
+@unittest.skipUnless(shutil.which("curl") and shutil.which("sh"), "needs sh and curl")
+class PdNotifySayTest(unittest.TestCase):
+    """B13-Lite: `pd-notify --say TEXT` for agent hooks."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def say(self, text, env_extra=None, stdin=None):
+        env = {"TMPDIR": self.tmp.name}
+        env.update(env_extra or {})
+        return run(["--say", text], env, input=stdin)
+
+    def test_sends_exactly_the_text_over_loopback(self):
+        with FakeEndpoint() as ep:
+            r = self.say("Claude needs you", {"PD_PORT": str(ep.port)})
+            path, headers, body = ep.hits[0]
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual((path, body), ("/notify", "Claude needs you"))
+        self.assertEqual(headers.get("X-Notify"), "1")
+
+    def test_ntfy_url_direct_and_never_printed(self):
+        with FakeEndpoint() as ep:
+            url = "http://127.0.0.1:%d/secret-topic-xyz" % ep.port
+            r = self.say("Claude is done", {"NTFY_URL": url, "PD_PORT": "1"})
+            hit = ep.hits[0]
+        self.assertEqual((hit[0], hit[2]), ("/secret-topic-xyz", "Claude is done"))
+        self.assertNotIn("secret-topic-xyz", r.stdout + r.stderr)
+        for f in Path(self.tmp.name).iterdir():
+            self.assertNotIn("secret-topic-xyz", f.read_text())
+
+    def test_stdin_env_and_cwd_never_reach_the_request(self):
+        payload = '{"message":"%s","cwd":"/home/x/%s"}' % (SECRET_ARG, SECRET_ENV)
+        with FakeEndpoint() as ep:
+            self.say("Claude needs you", {"PD_PORT": str(ep.port), "SECRETVAR": SECRET_ENV,
+                                          "PD_LABEL": "should-not-appear"}, stdin=payload)
+            path, headers, body = ep.hits[0]
+        blob = path + body + repr(headers)
+        for leaked in (SECRET_ARG, SECRET_ENV, "should-not-appear", str(ROOT), "/home/x"):
+            self.assertNotIn(leaked, blob)
+
+    def test_cooldown_sends_once_per_text(self):
+        with FakeEndpoint() as ep:
+            env = {"PD_PORT": str(ep.port)}
+            self.assertEqual(self.say("Claude needs you", env).returncode, 0)
+            self.assertEqual(self.say("Claude needs you", env).returncode, 0)
+            self.say("Claude is done", env)
+            bodies = [h[2] for h in ep.hits]
+        self.assertEqual(bodies, ["Claude needs you", "Claude is done"])
+
+    def test_cooldown_zero_disables_and_bad_value_falls_back(self):
+        with FakeEndpoint() as ep:
+            for _ in range(2):
+                self.say("Claude needs you", {"PD_PORT": str(ep.port), "PD_COOLDOWN": "0"})
+            self.assertEqual(len(ep.hits), 2)
+            for _ in range(2):
+                self.say("Other text", {"PD_PORT": str(ep.port), "PD_COOLDOWN": "abc"})
+            self.assertEqual(len(ep.hits), 3)
+
+    def test_expired_cooldown_sends_again(self):
+        with FakeEndpoint() as ep:
+            env = {"PD_PORT": str(ep.port), "PD_COOLDOWN": "1"}
+            self.say("Claude needs you", env)
+            time.sleep(2.1)
+            self.say("Claude needs you", env)
+            self.assertEqual(len(ep.hits), 2)
+
+    def test_failed_send_does_not_mute_the_next_one(self):
+        self.assertEqual(self.say("Claude needs you", {"PD_PORT": "1"}).returncode, 0)
+        with FakeEndpoint() as ep:
+            self.say("Claude needs you", {"PD_PORT": str(ep.port)})
+            self.assertEqual(len(ep.hits), 1)
+
+    def test_unreachable_or_unconfigured_or_unwritable_exits_zero_quietly(self):
+        t = time.monotonic()
+        r = self.say("Claude needs you", {"PD_PORT": "1"})
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertLess(time.monotonic() - t, 10)
+        with FakeEndpoint() as ep:
+            r = self.say("Claude needs you", {"PD_PORT": str(ep.port), "TMPDIR": "/definitely/not/here"})
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(len(ep.hits), 1)
+
+    def test_invalid_text_is_refused_and_sends_nothing(self):
+        bad = ["", "x" * 41, "a\nb", "a\tb", "x\x1b[31m", "a\x7fb", "a\u202eb", "a\u2066b",
+               "a\u200fb", "a\u061cb", "a\x85b"]
+        with FakeEndpoint() as ep:
+            for text in bad:
+                r = self.say(text, {"PD_PORT": str(ep.port)})
+                self.assertEqual(r.returncode, 1, repr(text))
+                self.assertEqual(r.stdout, "")
+                self.assertLess(len(r.stderr), 120)
+            self.assertEqual(ep.hits, [])
+
+    def test_boundary_and_unicode_text_accepted(self):
+        with FakeEndpoint() as ep:
+            self.say("x" * 40, {"PD_PORT": str(ep.port)})
+            self.say("Done \u2713", {"PD_PORT": str(ep.port)})
+            self.assertEqual([h[2] for h in ep.hits], ["x" * 40, "Done \u2713"])
+
+    def test_errors_never_exit_two(self):
+        # exit 2 from a Claude Code Stop hook blocks the agent from stopping
+        for args in (["--say"], ["--say", "a", "b"], ["--say", ""]):
+            self.assertEqual(run(args).returncode, 1, args)
+
+    def test_say_does_not_execute_anything(self):
+        marker = Path(self.tmp.name) / "ran"
+        self.say("$(touch %s)" % marker)
+        self.say("`touch %s`" % marker)
+        self.assertFalse(marker.exists())
+
+    def test_cooldown_file_is_never_written_through_a_symlink(self):
+        victim = Path(self.tmp.name) / "victim.txt"
+        victim.write_text("keep")
+        with FakeEndpoint() as ep:
+            env = {"PD_PORT": str(ep.port)}
+            self.say("Claude needs you", env)              # creates the real stamp file
+            stamp = next(Path(self.tmp.name).glob("pd-notify-say-*"))
+            stamp.unlink()
+            stamp.symlink_to(victim)                       # what a hostile local user would plant
+            self.say("Claude needs you", env)
+        self.assertEqual(victim.read_text(), "keep")
+
+    def test_wrap_mode_unchanged(self):
+        with FakeEndpoint() as ep:
+            r = run(["sh", "-c", "exit 4"], {"PD_PORT": str(ep.port)})
+        self.assertEqual(r.returncode, 4)
+        self.assertIn("exit 4", ep.hits[0][2])
+
 
 class PdNotifyCmdStructureTest(unittest.TestCase):
     """Structural only: nothing here runs on Windows."""
@@ -137,6 +267,18 @@ class PdNotifyCmdStructureTest(unittest.TestCase):
         for line in self.text.splitlines():
             if "curl" in line.lower():
                 # the URL may feed curl's stdin (before the pipe), never its arguments
+                self.assertNotIn("%NTFY_URL%", line.split("|")[-1])
+
+    def test_say_mode_structure(self):
+        body = self.text.split("\n:say\n", 1)[1]
+        self.assertNotIn("exit /b 2", body)           # exit 2 can block an agent hook
+        self.assertIn("-f", body)                     # an HTTP error must not count as sent
+        self.assertIn("$env:PD_SAY_TEXT", body)       # text reaches PowerShell via env, not argv
+        self.assertNotIn("%*", body)
+        for line in body.splitlines():
+            if "powershell" in line.lower() and "-Command" in line:
+                self.assertNotIn("%PD_SAY_TEXT%", line)
+            if "curl" in line.lower() and "|" in line:
                 self.assertNotIn("%NTFY_URL%", line.split("|")[-1])
 
 

@@ -9,9 +9,51 @@
 # If NTFY_URL is set the message goes straight to that URL (use this from WSL);
 # otherwise it goes to the local server's /notify (PD_PORT, default 8765).
 # A failed notification never changes the exit code of the wrapped command.
+#
+#   pd-notify --say "Claude needs you"
+#
+# Say mode (for agent hooks) sends exactly one fixed text and runs nothing. It never
+# reads stdin, so a hook's JSON payload (prompts, file names) cannot leak. The text is
+# at most 40 bytes with no control or bidi characters. The same text is sent at most
+# once per PD_COOLDOWN seconds (default 60; 0 disables). Errors exit 1, never 2: a hook
+# that exits 2 can block an agent (Claude Code's Stop hook), and a notifier must not.
+
+if [ "${1:-}" = "--say" ]; then
+    say_fail() { echo "pd-notify --say: $1" >&2; exit 1; }
+    [ "$#" -eq 2 ] || say_fail "usage: pd-notify --say TEXT"
+    text=$2
+    [ -n "$text" ] || say_fail "text is empty"
+    [ "$(printf '%s' "$text" | LC_ALL=C wc -c | tr -d ' ')" -le 40 ] || say_fail "text is longer than 40 bytes"
+    [ "$(printf '%s' "$text" | LC_ALL=C tr -d '\000-\037\177')" = "$text" ] || say_fail "text has control characters"
+    printf '%s' "$text" | LC_ALL=C grep -q -e "$(printf '\302[\200-\237]')" \
+        -e "$(printf '\342\200[\216\217\252-\256]')" -e "$(printf '\342\201[\246-\251]')" \
+        -e "$(printf '\330\234')" && say_fail "text has control or bidi characters"
+    cool=${PD_COOLDOWN:-60}
+    case $cool in ''|*[!0-9]*) cool=60 ;; esac
+    stamp="${TMPDIR:-/tmp}/pd-notify-say-$(printf '%s' "$text" | cksum | cut -d' ' -f1)"
+    now=$(date +%s)
+    if [ "$cool" -gt 0 ] && [ -r "$stamp" ]; then
+        last=
+        read -r last < "$stamp" 2>/dev/null
+        case $last in ''|*[!0-9]*) last=0 ;; esac
+        [ $((now - last)) -lt "$cool" ] && exit 0
+    fi
+    command -v curl >/dev/null 2>&1 || exit 0
+    if [ -n "${NTFY_URL:-}" ]; then
+        printf 'url = "%s"\n' "$NTFY_URL" |
+            curl -sS -f -K - -o /dev/null --connect-timeout 3 -m 5 --data-raw "$text" >/dev/null 2>&1
+    else
+        curl -sS -f -o /dev/null --connect-timeout 3 -m 5 -H 'X-Notify: 1' \
+            --data-raw "$text" "http://127.0.0.1:${PD_PORT:-8765}/notify" >/dev/null 2>&1 </dev/null
+    fi
+    # Remember the send only if it worked, so a dead ntfy does not mute the next real one.
+    # Never write through a symlink planted in a shared temp directory.
+    [ $? -eq 0 ] && [ ! -L "$stamp" ] && printf '%s\n' "$now" > "$stamp" 2>/dev/null
+    exit 0
+fi
 
 if [ "$#" -eq 0 ]; then
-    echo "usage: pd-notify COMMAND [ARGS...]" >&2
+    echo "usage: pd-notify COMMAND [ARGS...] | pd-notify --say TEXT" >&2
     exit 2
 fi
 

@@ -5,7 +5,12 @@ rem The message holds only status, exit code, duration and the optional label.
 rem It never includes the command line, paths, environment values or output.
 rem NTFY_URL set: post straight to it. Otherwise post to the local server /notify.
 rem A failed notification never changes the exit code of the wrapped command.
+rem   pd-notify.cmd --say "Claude needs you"   sends one fixed text (40 bytes at most,
+rem   no control or bidi characters), runs nothing, never reads stdin, and sends the same
+rem   text once per PD_COOLDOWN seconds (default 60, 0 disables). Errors exit 1, never 2:
+rem   a hook that exits 2 can block an agent. The text is operator-written; avoid quotes.
 setlocal EnableExtensions
+if /i "%~1"=="--say" goto :say
 if "%~1"=="" (
   echo usage: pd-notify COMMAND [ARGS...] 1>&2
   exit /b 2
@@ -40,3 +45,37 @@ if defined NTFY_URL (
 )
 :done
 exit /b %PD_RC%
+
+:say
+if "%~2"=="" goto :say_usage
+if not "%~3"=="" goto :say_usage
+set "PD_SAY_TEXT=%~2"
+set "PD_SAY_ACT="
+set "PD_STAMP="
+set "PD_NOW="
+for /f "usebackq tokens=1,2,3 delims=|" %%a in (`powershell -NoProfile -Command "$t=$env:PD_SAY_TEXT; if($t.Length -eq 0 -or [Text.Encoding]::UTF8.GetByteCount($t) -gt 40 -or $t -match '[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]'){'BAD'; exit}; $c=60; if($env:PD_COOLDOWN -match '^\d+$'){$c=[int]$env:PD_COOLDOWN}; $h=[BitConverter]::ToString([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($t))).Replace('-',''); $f=Join-Path $env:TEMP ('pd-notify-say-'+$h); $n=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); if($c -gt 0 -and (Test-Path -LiteralPath $f)){$l=0; [void][int64]::TryParse((Get-Content -LiteralPath $f -TotalCount 1),[ref]$l); if($n-$l -lt $c){'SKIP'; exit}}; 'SEND|'+$f+'|'+$n"`) do (
+  set "PD_SAY_ACT=%%a"
+  set "PD_STAMP=%%b"
+  set "PD_NOW=%%c"
+)
+if "%PD_SAY_ACT%"=="BAD" (
+  echo pd-notify --say: text is empty, longer than 40 bytes, or has control or bidi characters 1>&2
+  exit /b 1
+)
+if not "%PD_SAY_ACT%"=="SEND" exit /b 0
+where curl.exe >nul 2>&1
+if errorlevel 1 exit /b 0
+if defined NTFY_URL (
+  (echo url = "%NTFY_URL%") | curl.exe -sS -f -K - -o NUL --connect-timeout 3 -m 5 --data-raw "%PD_SAY_TEXT%" >nul 2>&1
+) else (
+  if not defined PD_PORT set "PD_PORT=8765"
+  curl.exe -sS -f -o NUL --connect-timeout 3 -m 5 -H "X-Notify: 1" --data-raw "%PD_SAY_TEXT%" "http://127.0.0.1:%PD_PORT%/notify" >nul 2>&1 <nul
+)
+rem Remember the send only if it worked, so a dead ntfy does not mute the next real one.
+if errorlevel 1 exit /b 0
+powershell -NoProfile -Command "Set-Content -LiteralPath $env:PD_STAMP -Value $env:PD_NOW" >nul 2>&1
+exit /b 0
+
+:say_usage
+echo pd-notify --say: usage: pd-notify --say TEXT 1>&2
+exit /b 1

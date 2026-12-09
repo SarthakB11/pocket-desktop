@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Masked in-page PIN prompt.
 - Keep-screen-awake toggle (Screen Wake Lock; unavailable over plain HTTP, and not needed in the Android wrapper).
 - `tools/pd-notify` and `tools/pd-notify.cmd`: run a command and send one generic notification when it finishes, see `docs/NOTIFICATIONS.md`.
+- `pd-notify --say TEXT` (and `pd-notify.cmd --say`): send one fixed text of up to 40 bytes from an agent hook, never reading stdin, with a per-text `PD_COOLDOWN` (default 60 s) and exit 1 (never 2) on errors. `docs/NOTIFICATIONS.md` documents Claude Code `Notification`, `Stop` and `StopFailure` hooks.
 - `--event-rules-config`: operator-defined, one-shot process-exit and window-title-state notification rules (Windows only) that the phone arms or disarms by id, see `docs/PROTOCOL.md`.
 - Collapsible soft-key row for agent CLIs (Enter, Esc, Tab, Shift+Tab, Ctrl+C, Up, Down, y, n, Continue), hidden while the phone keyboard is open. The web client grew by about 2.5 KB.
 - Lightweight `tests/` suite (stdlib `unittest`, run with `python -m unittest discover -s tests -t .`).
@@ -37,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `docs/NOTIFICATIONS.md` suggested a `127.0.0.1` `/notify` hook that cannot reach the server from WSL2 in NAT mode; the hook recipe now uses `pd-notify` with `NTFY_URL`.
 - Rotation flip when the on-screen keyboard opened, stale rotate-button state, and wrong layout height in the rotated view.
 - Hidden keyboard input now has an accessible name.
 

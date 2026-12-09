@@ -124,7 +124,7 @@ Quality, FPS and width can also be changed live from the client's settings panel
 
 The laptop sends one HTTP POST to ntfy and the free ntfy phone app shows it. No account, no keys.
 Any script can trigger it, for example when a build or a Claude Code task finishes. Setup, the
-Claude Code hook, iOS notes and privacy are in [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md).
+"Claude needs you" hooks, iOS notes and privacy are in [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md).
 
 ## Custom Presets
 
