@@ -1671,15 +1671,30 @@ EVENT_HOURLY = 20          # hard cap per rolling hour
 EVENT_PROBE_TIMEOUT = 2.0  # seconds
 EVENT_MAX_UNKNOWN = 3      # consecutive unknown polls before everything disarms
 EVENT_SUFFIX = {"process": "process exited", "window": "window state changed"}
+EVENT_PORT_SUFFIX = {"stops": "service stopped listening", "starts": "service started listening"}
+EVENT_KEYS = {"process": {"image"}, "window": {"title_contains", "fire_on"}, "port": {"port", "fire_on"}}
 _EVENT_ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 
 
-def _probe_events_unsupported(need_procs: bool, need_titles: bool) -> dict:
+def _probe_events_unsupported(need_procs: bool, need_titles: bool, need_ports: bool = False) -> dict:
     raise NotImplementedError
 
 
-def _probe_events_win32(need_procs: bool, need_titles: bool) -> dict:
-    """Stdlib ctypes probe: <=4096 lowercased image names, <=500 visible titles of <=256 chars."""
+def _listen_ports_from_table(raw: bytes, v6: bool) -> set:
+    """Local ports from a GetExtendedTcpTable owner-PID listener buffer (at most 4096 rows).
+    Reads the local port of each row and nothing else; the PID and addresses are never looked at."""
+    stride, off = (56, 20) if v6 else (24, 8)
+    if len(raw) < 4:
+        raise OSError
+    n = int.from_bytes(raw[:4], "little")
+    if n > 4096 or len(raw) < 4 + n * stride:
+        raise OSError
+    return {int.from_bytes(raw[4 + i * stride + off:6 + i * stride + off], "big") for i in range(n)}
+
+
+def _probe_events_win32(need_procs: bool, need_titles: bool, need_ports: bool = False) -> dict:
+    """Stdlib ctypes probe: <=4096 lowercased image names, <=500 visible titles of <=256 chars,
+    and the set of locally listening TCP ports read from the system table."""
     import ctypes
     from ctypes import wintypes
     out = {}
@@ -1739,6 +1754,24 @@ def _probe_events_win32(need_procs: bool, need_titles: bool) -> dict:
         if state["err"] or not (ok or state["capped"]):
             raise OSError  # unknown, never a partial list that could fire
         out["titles"] = titles
+    if need_ports:
+        ip = ctypes.windll.iphlpapi
+        ip.GetExtendedTcpTable.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL,
+                                           wintypes.ULONG, ctypes.c_int, wintypes.ULONG]
+        ip.GetExtendedTcpTable.restype = wintypes.DWORD
+        ports = set()
+        for fam in (2, 23):  # AF_INET, AF_INET6; class 3 = listeners only
+            size = wintypes.DWORD(0)
+            ip.GetExtendedTcpTable(None, ctypes.byref(size), False, fam, 3, 0)
+            for _ in range(3):  # the table can grow between the size query and the read
+                buf = ctypes.create_string_buffer(size.value + 4096)
+                size = wintypes.DWORD(len(buf))
+                if ip.GetExtendedTcpTable(buf, ctypes.byref(size), False, fam, 3, 0) == 0:
+                    ports |= _listen_ports_from_table(buf.raw[:size.value], fam == 23)
+                    break
+            else:
+                raise OSError
+        out["ports"] = ports
     return out
 
 
@@ -1749,7 +1782,7 @@ def _event_fold(s: str) -> str:
     return unicodedata.normalize("NFC", s).casefold()
 
 
-def load_event_rules_config(path: str) -> dict:
+def load_event_rules_config(path: str, server_port: Optional[int] = None) -> dict:
     """Strict startup-only loader. Exit messages name an index or id, never a value."""
     if _probe_events is _probe_events_unsupported:
         sys.exit("ERROR: --event-rules-config needs a Windows server")
@@ -1774,10 +1807,10 @@ def load_event_rules_config(path: str) -> dict:
         sys.exit("ERROR: --event-rules-config rules must have 1-8 entries")
     out = {}
     for idx, e in enumerate(rules):
-        if not isinstance(e, dict) or e.get("kind") not in EVENT_SUFFIX:
+        if not isinstance(e, dict) or not isinstance(e.get("kind"), str) or e["kind"] not in EVENT_KEYS:
             sys.exit(f"ERROR: --event-rules-config entry {idx} kind invalid")
         kind = e["kind"]
-        keys = {"id", "label", "kind"} | ({"image"} if kind == "process" else {"title_contains", "fire_on"})
+        keys = {"id", "label", "kind"} | EVENT_KEYS[kind]
         if set(e) != keys:
             sys.exit(f"ERROR: --event-rules-config entry {idx} has wrong keys")
         rid, label = e["id"], e["label"]
@@ -1794,6 +1827,13 @@ def load_event_rules_config(path: str) -> dict:
                     or not img.lower().endswith((".exe", ".com"))):
                 sys.exit(f"ERROR: --event-rules-config {rid}: image invalid")
             r["image"] = img.lower()
+        elif kind == "port":
+            port, fire = e["port"], e["fire_on"]
+            if type(port) is not int or not (1024 <= port <= 65535) or fire not in EVENT_PORT_SUFFIX:
+                sys.exit(f"ERROR: --event-rules-config {rid}: port rule invalid")
+            if port == server_port:
+                sys.exit(f"ERROR: --event-rules-config {rid}: port rule cannot watch the server's own port")
+            r["port"], r["fire_on"], r["suffix"] = port, fire, EVENT_PORT_SUFFIX[fire]
         else:
             tc, fire = e["title_contains"], e["fire_on"]
             if (not isinstance(tc, str) or not (3 <= len(tc.strip()) and len(tc) <= 64)
@@ -1820,11 +1860,13 @@ async def send_event_rules_catalog(app: web.Application, client: ClientRecord):
 async def _event_probe(state: "State", rids) -> Optional[dict]:
     """One bounded probe for the kinds needed. None = unknown."""
     kinds = {state.event_rules["rules"][r]["kind"] for r in rids}
-    want_p, want_t = "process" in kinds, "window" in kinds
+    want_p, want_t, want_n = "process" in kinds, "window" in kinds, "port" in kinds
     try:
-        res = await asyncio.wait_for(asyncio.to_thread(_probe_events, want_p, want_t), EVENT_PROBE_TIMEOUT)
+        args = (want_p, want_t, True) if want_n else (want_p, want_t)  # older two-argument probes keep working
+        res = await asyncio.wait_for(asyncio.to_thread(_probe_events, *args), EVENT_PROBE_TIMEOUT)
         if (want_p and not (isinstance(res.get("procs"), set) and res["procs"])) or \
-                (want_t and not (isinstance(res.get("titles"), list) and res["titles"])):
+                (want_t and not (isinstance(res.get("titles"), list) and res["titles"])) or \
+                (want_n and not (isinstance(res.get("ports"), set) and res["ports"])):
             return None  # empty = locked/disconnected session: unknown, never a flip
         return res
     except Exception as e:
@@ -1835,7 +1877,14 @@ async def _event_probe(state: "State", rids) -> Optional[dict]:
 def _event_observe(rule: dict, res: dict) -> bool:
     if rule["kind"] == "process":
         return rule["image"] in res["procs"]
+    if rule["kind"] == "port":
+        return rule["port"] in res["ports"]
     return any(rule["needle"] in _event_fold(t) for t in res["titles"] if isinstance(t, str))
+
+
+def _event_expects_present(rule: dict) -> bool:
+    """Arming baseline: True when the thing must exist now for the rule to fire on its going away."""
+    return rule["kind"] == "process" or rule["fire_on"] in ("match_ends", "stops")
 
 
 async def event_notify(app: web.Application, label: str, suffix: str):
@@ -1882,7 +1931,7 @@ async def event_step(app: web.Application, now: float):
                 del state.event_armed[rid]
                 rule = state.event_rules["rules"][rid]
                 await broadcast_json(app, {"t": "event_fired", "id": rid, "label": rule["label"]})
-                await event_notify(app, rule["label"], EVENT_SUFFIX[rule["kind"]])
+                await event_notify(app, rule["label"], rule.get("suffix") or EVENT_SUFFIX[rule["kind"]])
                 changed = True
     if changed:
         await broadcast_json(app, _event_catalog(state))
@@ -1937,7 +1986,7 @@ async def handle_event_arm(app: web.Application, client: ClientRecord, msg: dict
             if res is None or rid in state.event_armed:
                 return await reply(False, "not_available")
             seen = _event_observe(rule, res)
-            if seen != (rule["kind"] == "process" or rule["fire_on"] == "match_ends"):
+            if seen != _event_expects_present(rule):
                 return await reply(False, "not_available")  # baseline must be the opposite of fire_on
             state.event_armed[rid] = {"base": seen, "strikes": 0, "expires": time.monotonic() + state.event_rules["ttl"]}
         if state.event_task is None or state.event_task.done():
@@ -2601,7 +2650,7 @@ def main():
     if args.event_rules_config:
         if not pin:
             sys.exit("ERROR: --event-rules-config requires --pin or ACCESS_PIN to be set")
-        event_rules = load_event_rules_config(args.event_rules_config)
+        event_rules = load_event_rules_config(args.event_rules_config, args.port)
         log.info("event rules: %d", len(event_rules["rules"]))
 
     ntfy = args.ntfy or os.environ.get("NTFY_URL") or None
