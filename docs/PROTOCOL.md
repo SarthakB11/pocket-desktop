@@ -413,7 +413,20 @@ at most 64 KiB, outside `web/`:
 
 1 to 8 rules; `id` is `[a-z][a-z0-9_-]{0,31}`; `label` 1..40 chars without control or bidi characters;
 `image` ends in `.exe` or `.com`; `title_contains` is 3..64 chars (NFC, case-insensitive);
-`fire_on` is `match_ends` or `match_starts`; `poll_seconds` 2..60; `max_armed_minutes` 1..1440.
+`fire_on` is `match_ends` or `match_starts` for a window rule; `poll_seconds` 2..60; `max_armed_minutes` 1..1440.
+
+A third kind watches a local TCP port (B14):
+
+```
+{"id":"web","label":"Web app","kind":"port","port":8501,"fire_on":"stops"}
+```
+
+`port` is an integer 1024..65535 and may not equal the server's own `--port`; `fire_on` is `stops` (arm only
+while something listens on it; fires after two polls with no listener) or `starts` (the opposite). The server
+reads Windows' TCP listener table, which covers IPv4 and IPv6 and services forwarded from WSL. It never
+connects to the port and never reads an address or process id. The notification text is the label plus
+`service stopped listening` or `service started listening`; the port number is never sent to the phone, logged
+or echoed in an error. "Listening" does not mean healthy: a hung service keeps its listener.
 Unknown keys, duplicate keys and NaN are refused. Error messages never contain configured values.
 
 After authentication the server sends the catalog (its presence is the capability signal), and

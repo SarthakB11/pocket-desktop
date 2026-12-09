@@ -138,7 +138,8 @@ anything from the remote session into a notification, and never prints or logs t
 
 `--event-rules-config PATH` (requires a PIN) lets the operator define up to 8 one-shot rules: a
 `process` rule fires when every instance of an image name has exited, a `window` rule fires when a
-title substring match starts or ends. The phone can only arm or disarm a configured id; it cannot
+title substring match starts or ends, and a `port` rule fires when a TCP listener on a chosen local
+port stops or starts. The phone can only arm or disarm a configured id; it cannot
 supply a name, title, path or PID. A rule fires once, then disarms. Jobs running inside WSL are not
 visible to these rules.
 
@@ -150,3 +151,7 @@ visible to these rules.
   all clients. Armed rules expire after `max_armed_minutes` (default 720, max 1440). Nothing is
   persisted, so a server restart disarms all rules.
 - With no armed rule the server does no polling at all.
+- Port rules (for a dev server, a container or a service inside WSL) read the system's listener table: no
+  connection is made and no process id or address is read. They tell you a listener went away, not that a
+  service is healthy, and a crash that restarts within about two polls is not seen. Notification text is
+  `<label>: service stopped listening` (or `started`); the port number never leaves the laptop.

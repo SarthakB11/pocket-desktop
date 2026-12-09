@@ -412,10 +412,10 @@ because neither shell history has timestamps.
 | --- | --- | --- | --- | --- |
 | B12 | ~~**PowerShell-native `pd-notify`**~~ **DONE, no new script needed**: tested from Windows PowerShell with a venv-style `PATH`; `pd-notify` resolves to the `.cmd`, exit codes and `--say` work. The test found and fixed a real bug: a wrapped `.cmd` (`npm`, `npx`) never returned, so it never notified | PowerShell is two thirds of shell history; Python is its top command | S | One `call` branch in the `.cmd` |
 | B13 | ~~**"Agent is waiting" event-rule recipe**~~ **SHIPPED as B13-Lite, redirected** from a B11 window-title rule (a terminal window reports only its selected tab's title, and a WSL agent's title is unverified) to the agent's own hook: `pd-notify --say TEXT` sends one fixed text, never the hook payload, with a per-text cooldown; documented `Notification`, `Stop` and `StopFailure` hooks; fixed the NOTIFICATIONS hook example that could not work from WSL | Long unattended agent sessions; one stalled about a week | S | No server or client change |
-| B14 | **Local port watch** (extends B11): an operator-listed set of loopback TCP ports that the server probes only while armed, notifying once when one stops answering | About 115 launches of local web dev servers and about 170 Docker commands | M | Bounded polling while armed only; no new dependency; the phone sees an id and a label, never the port number |
+| B14 | ~~**Local port watch**~~ **SHIPPED** as a B11 rule kind, with a different probe than first proposed: it reads Windows' TCP listener table instead of connecting, because a closed loopback port takes about 2 s to refuse on Windows, longer than the probe timeout. Measured: a service killed inside WSL leaves the table about 0.5 s later | About 115 launches of local web dev servers and about 170 Docker commands | M | Table read while armed only; no connection, no dependency, no client change; server +2.9 KB |
 
 Order of work: B13 and B12 first (smallest, highest payoff), then B14. None of these changes the
-single-file client or adds a dependency; B12 and B13 are built (see above), B14 is not; each needs its own plan review
+single-file client or adds a dependency; B12, B13 and B14 are built (see above); each needs its own plan review
 before code, as the earlier rounds did. Real-device checks (Windows, phone, ntfy) are still open
 for everything in Tier B.
 
