@@ -1046,6 +1046,38 @@ def _usage_retain_months(months: dict, current: str = None) -> bool:
     return changed
 
 
+def _usage_file_stat_or_raise(path: str):
+    listed = os.lstat(path)
+    if (not stat.S_ISREG(listed.st_mode) or listed.st_nlink != 1
+            or getattr(listed, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+        raise OSError
+    return listed
+
+
+def _read_usage_insights_safely(path: str) -> bytes:
+    """Read one unlinked regular state file through an identity-stable fd."""
+    before = _usage_file_stat_or_raise(path)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        after_open = _usage_file_stat_or_raise(path)
+        if not os.path.samestat(before, opened) or not os.path.samestat(opened, after_open):
+            raise OSError
+        raw = b""
+        while len(raw) <= USAGE_INSIGHTS_MAX_BYTES:
+            chunk = os.read(fd, USAGE_INSIGHTS_MAX_BYTES + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+        after_read = _usage_file_stat_or_raise(path)
+        if not os.path.samestat(opened, after_read):
+            raise OSError
+        return raw
+    finally:
+        os.close(fd)
+
+
 def _usage_path_or_exit(path: str) -> str:
     if not isinstance(path, str) or not path or "\x00" in path or not os.path.isabs(path):
         sys.exit("ERROR: --usage-insights must be an absolute local file path outside web/")
@@ -1059,8 +1091,8 @@ def _usage_path_or_exit(path: str) -> str:
                 or os.path.normcase(os.path.realpath(parent)) != os.path.normcase(parent)):
             raise OSError
         if os.path.lexists(candidate):
-            listed = os.lstat(candidate)
-            if not stat.S_ISREG(listed.st_mode) or os.path.realpath(candidate) != candidate:
+            _usage_file_stat_or_raise(candidate)
+            if os.path.normcase(os.path.realpath(candidate)) != os.path.normcase(candidate):
                 raise OSError
         web_dir = os.path.realpath(Path(__file__).resolve().parent.parent / "web")
         if os.path.commonpath([os.path.normcase(candidate), os.path.normcase(web_dir)]) == os.path.normcase(web_dir):
@@ -1102,6 +1134,8 @@ def _usage_document(store: UsageInsights) -> bytes:
 def _write_usage_insights(store: UsageInsights):
     raw = _usage_document(store)
     directory, name = os.path.dirname(store.path), os.path.basename(store.path)
+    if os.path.lexists(store.path):
+        _usage_file_stat_or_raise(store.path)
     temp = os.path.join(directory, ".%s.%s.tmp" % (name, secrets.token_hex(8)))
     fd = None
     try:
@@ -1112,6 +1146,7 @@ def _write_usage_insights(store: UsageInsights):
             output.flush()
             os.fsync(output.fileno())
         os.replace(temp, store.path)
+        _usage_file_stat_or_raise(store.path)
         with contextlib.suppress(OSError):
             os.chmod(store.path, 0o600)
     finally:
@@ -1126,7 +1161,7 @@ def load_usage_insights_state(path: str) -> UsageInsights:
     if not os.path.exists(store.path):
         return store
     try:
-        doc = _usage_doc_or_raise(Path(store.path).read_bytes())
+        doc = _usage_doc_or_raise(_read_usage_insights_safely(store.path))
         store.months = doc["months"]
         if _usage_retain_months(store.months):
             _write_usage_insights(store)
@@ -1135,6 +1170,15 @@ def load_usage_insights_state(path: str) -> UsageInsights:
         store.reason = "unavailable"
         store.months = {}
     return store
+
+
+def _schedule_usage_flush(app: web.Application):
+    store = app["state"].usage_insights
+    if store is None or not store.available or not store.dirty:
+        return
+    if store.flush_task is None or store.flush_task.done():
+        delay = max(0.0, 60.0 - (time.monotonic() - store.last_flush))
+        store.flush_task = asyncio.get_running_loop().create_task(_flush_usage_after(app, delay))
 
 
 def record_usage_insight(app: web.Application, counter: str, month: str = None):
@@ -1151,9 +1195,7 @@ def record_usage_insight(app: web.Application, counter: str, month: str = None):
     if bucket[counter] < USAGE_INSIGHT_MAX_COUNT:
         bucket[counter] += 1
     store.dirty = True
-    if store.flush_task is None or store.flush_task.done():
-        delay = max(0.0, 60.0 - (time.monotonic() - store.last_flush))
-        store.flush_task = asyncio.get_running_loop().create_task(_flush_usage_after(app, delay))
+    _schedule_usage_flush(app)
 
 
 async def _flush_usage_after(app: web.Application, delay: float):
@@ -1164,9 +1206,12 @@ async def _flush_usage_after(app: web.Application, delay: float):
 
 async def flush_usage_insights(app: web.Application):
     store = app["state"].usage_insights
-    if store is None or not store.available or not store.dirty:
+    if store is None or not store.available:
         return
-    _usage_retain_months(store.months)
+    if _usage_retain_months(store.months):
+        store.dirty = True
+    if not store.dirty:
+        return
     try:
         await asyncio.to_thread(_write_usage_insights, store)
     except Exception:
@@ -1181,7 +1226,8 @@ async def flush_usage_insights(app: web.Application):
 def _usage_summary(store: UsageInsights) -> dict:
     if not store.available:
         return {"t": "usage_insights_summary", "status": "unavailable"}
-    _usage_retain_months(store.months)
+    if _usage_retain_months(store.months):
+        store.dirty = True
     totals = {name: 0 for name in USAGE_INSIGHT_COUNTERS}
     for bucket in store.months.values():
         for name in USAGE_INSIGHT_COUNTERS:
@@ -1203,7 +1249,9 @@ async def handle_usage_insights(app: web.Application, client: ClientRecord, msg:
     if set(msg) != {"t"}:
         await safe_send_json(client, {"t": "usage_insights_result", "status": "invalid_request"})
         return
-    await safe_send_json(client, _usage_summary(app["state"].usage_insights))
+    summary = _usage_summary(app["state"].usage_insights)
+    _schedule_usage_flush(app)
+    await safe_send_json(client, summary)
 
 
 async def handle_usage_insights_clear(app: web.Application, client: ClientRecord, msg: dict):

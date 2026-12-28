@@ -1,5 +1,6 @@
 """B15 usage insights: strict local store, protocol, retention and privacy."""
 import asyncio
+import contextlib
 import json
 import os
 import tempfile
@@ -68,6 +69,18 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             H.make_app(usage_insights=store)
 
+    @unittest.skipUnless(hasattr(os, "link"), "needs hard links")
+    def test_rejects_state_hard_linked_into_served_web_tree(self):
+        web_path = Path(S.__file__).resolve().parent.parent / "web" / ".usage-insights-hardlink-test.json"
+        outside = tempfile.TemporaryDirectory(dir=web_path.parent.parent)
+        self.addCleanup(outside.cleanup)
+        linked_path = Path(outside.name) / "usage.json"
+        web_path.write_text(json.dumps(valid_doc()), encoding="utf-8")
+        self.addCleanup(web_path.unlink)
+        os.link(web_path, linked_path)
+        with self.assertRaises(SystemExit):
+            S.load_usage_insights_state(str(linked_path))
+
     def test_retention_keeps_only_current_and_two_preceding_months(self):
         months = {
             "2026-09": {name: 1 for name in S.USAGE_INSIGHT_COUNTERS},
@@ -117,6 +130,31 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
             S._write_usage_insights = original
         self.assertFalse(self.store.available)
         self.assertEqual(self.store.reason, "unavailable")
+
+    async def test_live_rollover_summary_marks_dirty_and_shutdown_flush_persists_prune(self):
+        self.store.months = {
+            month: {name: 1 for name in S.USAGE_INSIGHT_COUNTERS}
+            for month in ("2026-10", "2026-11", "2026-12")
+        }
+        S._write_usage_insights(self.store)
+        original = S._usage_month_now
+        S._usage_month_now = lambda: "2027-01"
+        try:
+            self.store.last_flush = S.time.monotonic()
+            client = S.ClientRecord(ws=FakeWS(), lock=asyncio.Lock(), authed=True, peer="127.0.0.1")
+            await S.handle_usage_insights(self.app, client, {"t": "usage_insights"})
+            self.assertEqual(set(self.store.months), {"2026-11", "2026-12"})
+            self.assertTrue(self.store.dirty)
+            self.assertIsNotNone(self.store.flush_task)
+            self.store.flush_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.store.flush_task
+            self.store.flush_task = None
+            await S.flush_usage_insights(self.app)
+        finally:
+            S._usage_month_now = original
+        persisted = S._usage_doc_or_raise(Path(self.path).read_bytes())
+        self.assertEqual(set(persisted["months"]), {"2026-11", "2026-12"})
 
 
 class FakeWS:
