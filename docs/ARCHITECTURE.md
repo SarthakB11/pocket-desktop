@@ -1122,3 +1122,12 @@ numbers, timing measurements, or byte-size figures are asserted anywhere in
 this document beyond what's stated as verified project fact or directly
 computable from the read source (e.g. `blob.size / 1024`, which is a
 formula in the code, not a measured result).
+
+
+## B15 Usage insights: local aggregate only
+
+Usage insights is an optional server-local counter file, enabled only by `--usage-insights PATH` together with a PIN. It is not a machine-activity profile. The server holds seven fixed counters in memory and increments one only after an authenticated optional capability succeeds: previous-window switching, text send, clipboard snapshot, file pull, log snapshot, or event-rule arm/disarm.
+
+The state contains at most three calendar-month buckets and no event records. It deliberately excludes screen data, typed text, clipboard/log/file contents, names, paths, rule details, hosts, timestamps, durations, session metadata, and diagnostics. The store performs no disk I/O on an eligible action. It flushes atomically at most once per 60 seconds when an action has made it dirty, and on graceful shutdown. A malformed or unwritable state disables only insights for that process; desktop control continues.
+
+The authenticated client receives a capability marker when the server was opted in. The Settings card stays absent otherwise. A person presses Refresh to request a compact summary, which contains only fixed display labels, aggregate totals, and a coarse coverage state. Clear usage history sends a pathless authenticated request and atomically writes an empty valid state. The client retains no result in browser storage and performs no polling or background request.

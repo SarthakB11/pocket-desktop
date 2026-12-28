@@ -450,3 +450,37 @@ needs the image running, `match_ends` needs a match, `match_starts` needs none),
 When a rule fires, all authenticated clients get `{"t":"event_fired","id":"render","label":"Render"}`
 and, if ntfy is configured, one notification (see `docs/NOTIFICATIONS.md`). Without the flag, `event_arm`
 gets the usual unknown-message error and no catalog is sent.
+
+## B15 Usage insights (opt-in, local-only aggregate)
+
+Enabled only with `--usage-insights PATH` and a PIN. `PATH` is an absolute local file outside `web/`; it is read and written only by the server process and is never exposed through an HTTP route, WebSocket payload, download, notification, or log field.
+
+After authentication the server advertises the card:
+
+```
+{"t":"usage_insights_capability"}
+```
+
+The authenticated client can manually request a summary with exact keys only:
+
+```
+{"t":"usage_insights"}
+```
+
+The successful response contains only fixed labels, integer totals across retained months, and a coarse coverage label. It never includes a month, date, timestamp, request input, path, host, rule ID, content, filename, or diagnostic detail:
+
+```
+{"t":"usage_insights_summary","status":"ok","coverage":"partial three-month window","items":[{"label":"Previous window","count":3},...]}
+```
+
+The seven fixed labels are Previous window, Send text, Clipboard snapshot, File pull, Log snapshot, Arm event rule, and Disarm event rule. A disabled or unsafe local state returns `{"t":"usage_insights_summary","status":"unavailable"}`.
+
+Clear is authenticated, exact-shape, and pathless:
+
+```
+{"t":"usage_insights_clear"}
+```
+
+It atomically replaces only the optional usage state with an empty valid document, then replies with `{"t":"usage_insights_clear_result","status":"ok"}` and an empty summary. Invalid request shapes return `{"t":"usage_insights_result","status":"invalid_request"}`. No caller chooses a path, month, counter, label, or retention value.
+
+Counters increment only after an authenticated successful invocation of `prev_window`, `send_text`, `clipboard_get`, `file_pull_request`, `log_tail_get`, or an event-rule arm/disarm. Failed, malformed, unauthenticated, rate-limited, unsupported, and server-error requests do not increment. State contains at most the current calendar month and two preceding month buckets, each with the seven fixed non-negative integer counters. It is capped at 4 KiB; the summary is capped at 1 KiB. There is no polling, automatic summary request, export, telemetry, or external service call.
