@@ -32,6 +32,7 @@ anywhere over Tailscale.
 - **Text transfer**: send single-line Unicode text from phone to the focused Windows app without pressing Enter; works for long passwords, prompts, or commands that need review before submission
 - **Clipboard snapshot**: fetch the current Windows clipboard text to the phone with one explicit tap (opt-in with `--clipboard-read`, requires PIN); read-only, no sync or polling
 - **Log tail** (opt-in): view the last lines of a few laptop log files you list at startup with `--log-tail-config`; requires PIN, explicit refresh only, UTF-8 text, 8 KiB per snapshot, no polling (see below)
+- **Usage insights** (opt-in): view aggregate successful uses of optional Pocket Desktop tools over the last three months; local-only counters with no content, paths, timestamps, or telemetry
 - **Phone notifications** through [ntfy](https://ntfy.sh): see [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md)
 - **Origin check** on the WebSocket, so other web pages cannot drive your desktop
 - Preset buttons for the Start menu, Explorer, Chrome, a terminal, Claude Code, window switching and more
@@ -80,6 +81,20 @@ closes. Limits: UTF-8 text only (binary files are refused), files must exist at 
 symlinks or network paths, and the file is a best-effort snapshot, not a live stream. Logs can
 contain secrets, so list only files you are happy to read on the phone.
 
+### Usage insights
+
+Start with `--pin <code> --usage-insights <absolute local file path>`. This explicitly enables a
+small local file containing only seven aggregate integer counters in the current calendar month and
+the two preceding months. The authenticated Settings card shows only their three-month totals and a
+coarse coverage label. It has a manual Refresh and a confirmed Clear usage history action.
+
+The counters increment only after a successful `prev_window`, text send, clipboard snapshot, file
+pull, log snapshot, or event-rule arm/disarm action. The file never stores screen data, typed text,
+clipboard/log/file content, names, paths, event-rule details, hosts, timestamps, session data, or
+any other machine activity. It is limited to 4 KiB, kept outside `web/`, written atomically at most
+once per minute and on graceful shutdown, and is never served, logged, uploaded, or sent over the
+network. Delete the configured local file manually if recovery is needed.
+
 ### Remote access with Tailscale
 
 Install [Tailscale](https://tailscale.com) on the laptop and the phone, sign in to the same account,
@@ -117,6 +132,7 @@ parameters; for `--ntfy`, `--notify-click` and `--allow-host`, run `server.py` d
 | `--notify-click` | none (or `NOTIFY_CLICK_URL`)   | URL opened when a notification is tapped                        |
 | `--allow-host`   | none (or `ALLOW_HOSTS`)        | Extra host name accepted for `/ws`; repeatable                  |
 | `--presets`      | none                           | JSON file with custom presets (see [Custom Presets](#custom-presets)); requires `--pin` |
+| `--usage-insights` | none                         | Local-only aggregate usage counter file outside `web/`; requires `--pin` |
 
 Quality, FPS and width can also be changed live from the client's settings panel.
 

@@ -32,6 +32,7 @@ import time
 import unicodedata
 import zlib
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote, urlsplit
@@ -147,6 +148,7 @@ class Config:
     allow_hosts: tuple = ()             # extra Host names accepted for /ws browser connections
     presets_path: Optional[str] = None  # B4: path to presets JSON file, None means no custom presets
     clipboard_read: bool = False        # B7: enable clipboard readback, requires PIN
+    usage_insights_path: Optional[str] = None  # B15: local-only aggregate counter file, requires PIN
 
 
 @dataclass(eq=False)
@@ -210,6 +212,7 @@ class State:
         self.event_tokens = EVENT_BURST
         self.event_stamp = time.monotonic()
         self.event_hour = []
+        self.usage_insights = None       # B15: optional local aggregate counters only
 
 
 NOTIFY_BURST = 5          # token bucket: burst size, refilled at 1 token/s
@@ -983,6 +986,243 @@ async def broadcast_bytes(app: web.Application, data: bytes):
 
 
 # ==========================================================================
+# B15 usage insights - explicit local-only aggregate counters
+# ==========================================================================
+USAGE_INSIGHTS_MAX_BYTES = 4 * 1024
+USAGE_INSIGHTS_SUMMARY_MAX_BYTES = 1024
+USAGE_INSIGHT_MAX_COUNT = 1_000_000_000
+USAGE_INSIGHT_COUNTERS = (
+    "prev_window", "send_text", "clipboard_snapshot", "file_pull",
+    "log_snapshot", "event_rule_arm", "event_rule_disarm",
+)
+USAGE_INSIGHT_LABELS = {
+    "prev_window": "Previous window",
+    "send_text": "Send text",
+    "clipboard_snapshot": "Clipboard snapshot",
+    "file_pull": "File pull",
+    "log_snapshot": "Log snapshot",
+    "event_rule_arm": "Arm event rule",
+    "event_rule_disarm": "Disarm event rule",
+}
+_USAGE_MONTH_RE = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")
+
+
+class UsageInsights:
+    """Server-local aggregate state. It never contains request content or IDs."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.months = {}
+        self.available = True
+        self.reason = ""
+        self.dirty = False
+        self.last_flush = 0.0
+        self.flush_task = None
+
+
+def _usage_month_now() -> str:
+    return date.today().strftime("%Y-%m")
+
+
+def _usage_previous_months(current: str) -> tuple:
+    year, month = (int(part) for part in current.split("-"))
+    values = []
+    for _ in range(3):
+        values.append("%04d-%02d" % (year, month))
+        month -= 1
+        if month == 0:
+            year -= 1
+            month = 12
+    return tuple(values)
+
+
+def _usage_retain_months(months: dict, current: str = None) -> bool:
+    keep = set(_usage_previous_months(current or _usage_month_now()))
+    changed = False
+    for key in list(months):
+        if key not in keep:
+            del months[key]
+            changed = True
+    return changed
+
+
+def _usage_path_or_exit(path: str) -> str:
+    if not isinstance(path, str) or not path or "\x00" in path or not os.path.isabs(path):
+        sys.exit("ERROR: --usage-insights must be an absolute local file path outside web/")
+    normalized = path.replace("\\", "/")
+    if normalized.startswith("//") or ".." in normalized.split("/"):
+        sys.exit("ERROR: --usage-insights must be an absolute local file path outside web/")
+    candidate = os.path.abspath(path)
+    parent = os.path.dirname(candidate)
+    try:
+        if (not os.path.isdir(parent)
+                or os.path.normcase(os.path.realpath(parent)) != os.path.normcase(parent)):
+            raise OSError
+        if os.path.lexists(candidate):
+            listed = os.lstat(candidate)
+            if not stat.S_ISREG(listed.st_mode) or os.path.realpath(candidate) != candidate:
+                raise OSError
+        web_dir = os.path.realpath(Path(__file__).resolve().parent.parent / "web")
+        if os.path.commonpath([os.path.normcase(candidate), os.path.normcase(web_dir)]) == os.path.normcase(web_dir):
+            raise OSError
+    except (OSError, ValueError):
+        sys.exit("ERROR: --usage-insights path rejected")
+    return candidate
+
+
+def _usage_doc_or_raise(raw: bytes) -> dict:
+    if len(raw) > USAGE_INSIGHTS_MAX_BYTES:
+        raise ValueError
+    text = raw.decode("utf-8", errors="strict")
+    doc = json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_nan_inf)
+    if not isinstance(doc, dict) or set(doc) != {"version", "months"} or doc["version"] != 1:
+        raise ValueError
+    months = doc["months"]
+    if not isinstance(months, dict) or len(months) > 3:
+        raise ValueError
+    for month, counters in months.items():
+        if not isinstance(month, str) or not _USAGE_MONTH_RE.fullmatch(month):
+            raise ValueError
+        if not isinstance(counters, dict) or set(counters) != set(USAGE_INSIGHT_COUNTERS):
+            raise ValueError
+        for value in counters.values():
+            if type(value) is not int or not (0 <= value <= USAGE_INSIGHT_MAX_COUNT):
+                raise ValueError
+    return doc
+
+
+def _usage_document(store: UsageInsights) -> bytes:
+    doc = {"version": 1, "months": store.months}
+    raw = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    if len(raw) > USAGE_INSIGHTS_MAX_BYTES:
+        raise OSError
+    return raw
+
+
+def _write_usage_insights(store: UsageInsights):
+    raw = _usage_document(store)
+    directory, name = os.path.dirname(store.path), os.path.basename(store.path)
+    temp = os.path.join(directory, ".%s.%s.tmp" % (name, secrets.token_hex(8)))
+    fd = None
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            fd = None
+            output.write(raw)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temp, store.path)
+        with contextlib.suppress(OSError):
+            os.chmod(store.path, 0o600)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp)
+
+
+def load_usage_insights_state(path: str) -> UsageInsights:
+    store = UsageInsights(_usage_path_or_exit(path))
+    if not os.path.exists(store.path):
+        return store
+    try:
+        doc = _usage_doc_or_raise(Path(store.path).read_bytes())
+        store.months = doc["months"]
+        if _usage_retain_months(store.months):
+            _write_usage_insights(store)
+    except (OSError, UnicodeError, ValueError, TypeError):
+        store.available = False
+        store.reason = "unavailable"
+        store.months = {}
+    return store
+
+
+def record_usage_insight(app: web.Application, counter: str, month: str = None):
+    if counter not in USAGE_INSIGHT_COUNTERS:
+        raise ValueError("unknown usage insight counter")
+    store = app["state"].usage_insights
+    if store is None or not store.available:
+        return
+    current = month or _usage_month_now()
+    if not _USAGE_MONTH_RE.fullmatch(current):
+        raise ValueError("invalid usage month")
+    _usage_retain_months(store.months, current)
+    bucket = store.months.setdefault(current, {name: 0 for name in USAGE_INSIGHT_COUNTERS})
+    if bucket[counter] < USAGE_INSIGHT_MAX_COUNT:
+        bucket[counter] += 1
+    store.dirty = True
+    if store.flush_task is None or store.flush_task.done():
+        delay = max(0.0, 60.0 - (time.monotonic() - store.last_flush))
+        store.flush_task = asyncio.get_running_loop().create_task(_flush_usage_after(app, delay))
+
+
+async def _flush_usage_after(app: web.Application, delay: float):
+    if delay:
+        await asyncio.sleep(delay)
+    await flush_usage_insights(app)
+
+
+async def flush_usage_insights(app: web.Application):
+    store = app["state"].usage_insights
+    if store is None or not store.available or not store.dirty:
+        return
+    _usage_retain_months(store.months)
+    try:
+        await asyncio.to_thread(_write_usage_insights, store)
+    except Exception:
+        store.available = False
+        store.reason = "unavailable"
+        store.dirty = False
+        return
+    store.dirty = False
+    store.last_flush = time.monotonic()
+
+
+def _usage_summary(store: UsageInsights) -> dict:
+    if not store.available:
+        return {"t": "usage_insights_summary", "status": "unavailable"}
+    _usage_retain_months(store.months)
+    totals = {name: 0 for name in USAGE_INSIGHT_COUNTERS}
+    for bucket in store.months.values():
+        for name in USAGE_INSIGHT_COUNTERS:
+            totals[name] += bucket[name]
+    items = [{"label": USAGE_INSIGHT_LABELS[name], "count": totals[name]} for name in USAGE_INSIGHT_COUNTERS]
+    coverage = "three-month window complete" if len(store.months) == 3 else "partial three-month window"
+    summary = {"t": "usage_insights_summary", "status": "ok", "coverage": coverage, "items": items}
+    if len(json.dumps(summary, separators=(",", ":")).encode("utf-8")) > USAGE_INSIGHTS_SUMMARY_MAX_BYTES:
+        return {"t": "usage_insights_summary", "status": "unavailable"}
+    return summary
+
+
+async def send_usage_insights_capability(app: web.Application, client: ClientRecord):
+    if app["state"].usage_insights is not None:
+        await safe_send_json(client, {"t": "usage_insights_capability"})
+
+
+async def handle_usage_insights(app: web.Application, client: ClientRecord, msg: dict):
+    if set(msg) != {"t"}:
+        await safe_send_json(client, {"t": "usage_insights_result", "status": "invalid_request"})
+        return
+    await safe_send_json(client, _usage_summary(app["state"].usage_insights))
+
+
+async def handle_usage_insights_clear(app: web.Application, client: ClientRecord, msg: dict):
+    if set(msg) != {"t"}:
+        await safe_send_json(client, {"t": "usage_insights_result", "status": "invalid_request"})
+        return
+    store = app["state"].usage_insights
+    if not store.available:
+        await safe_send_json(client, {"t": "usage_insights_clear_result", "status": "unavailable"})
+        return
+    store.months = {}
+    store.dirty = True
+    await flush_usage_insights(app)
+    status = "ok" if store.available else "unavailable"
+    await safe_send_json(client, {"t": "usage_insights_clear_result", "status": status})
+    await safe_send_json(client, _usage_summary(store))
+
+
+# ==========================================================================
 # B7 message handlers - safe text transfer and clipboard readback
 # ==========================================================================
 
@@ -1051,7 +1291,7 @@ def _validate_send_text(msg: dict) -> tuple[bool, Optional[str], str]:
     return (True, text, "")
 
 
-async def handle_prev_window(ctl, client: ClientRecord, msg: dict):
+async def handle_prev_window(app: web.Application, ctl, client: ClientRecord, msg: dict):
     """B6-Lite: one fixed Alt+Tab. No window metadata is read, logged or returned."""
     async def reply(code=None):
         out = {"t": "prev_window_result", "ok": code is None}
@@ -1071,6 +1311,7 @@ async def handle_prev_window(ctl, client: ClientRecord, msg: dict):
         ctl.combo(["alt", "tab"])
     except Exception:
         return await reply("failed")
+    record_usage_insight(app, "prev_window")
     await reply()
 
 
@@ -1107,6 +1348,7 @@ async def handle_send_text(app: web.Application, client: ClientRecord, msg: dict
         success = await asyncio.to_thread(_send_unicode_text_win32, text)
         
         if success:
+            record_usage_insight(app, "send_text")
             await safe_send_json(client, {"t": "send_text_result", "ok": True})
         else:
             await safe_send_json(client, {"t": "send_text_result", "ok": False, "code": "failed"})
@@ -1150,6 +1392,7 @@ async def handle_clipboard_get(app: web.Application, client: ClientRecord, msg: 
         success, text, error_code = await asyncio.to_thread(_get_clipboard_text_win32)
         
         if success:
+            record_usage_insight(app, "clipboard_snapshot")
             await safe_send_json(client, {"t": "clipboard_result", "ok": True, "text": text})
         else:
             await safe_send_json(client, {"t": "clipboard_result", "ok": False, "code": error_code})
@@ -1381,6 +1624,7 @@ async def handle_log_tail_get(app: web.Application, client: ClientRecord, msg: d
             code, text, shown, clipped = "read_failed", "", 0, False
     if code != "ok":
         return await fail(code)
+    record_usage_insight(app, "log_snapshot")
     await safe_send_json(client, {"t": "log_tail_result", "ok": True, "id": lid,
                                   "text": text, "lines": shown, "clipped": clipped})
 
@@ -1575,6 +1819,7 @@ async def handle_file_pull_request(app: web.Application, client: ClientRecord, m
         "expires": now + FILE_PULL_TOKEN_TTL,
         "consumed": False,
     }
+    record_usage_insight(app, "file_pull")
     await safe_send_json(client, {"t": "file_pull_token", "id": fid, "token": token,
                                   "alias": entry["alias"], "size": size,
                                   "ttl": int(FILE_PULL_TOKEN_TTL)})
@@ -1992,6 +2237,7 @@ async def handle_event_arm(app: web.Application, client: ClientRecord, msg: dict
         if state.event_task is None or state.event_task.done():
             state.event_task = asyncio.get_running_loop().create_task(event_watch_loop(app))
         state.event_wake.set()
+    record_usage_insight(app, "event_rule_arm" if on else "event_rule_disarm")
     await reply(True, "ok", rid)
     await broadcast_json(app, _event_catalog(state))
 
@@ -2032,6 +2278,7 @@ async def handle_auth(app: web.Application, client: ClientRecord, msg: dict):
         await safe_send_json(client, {"t": "auth_ok"})
         # B7: Send capabilities after auth (even in no-PIN mode)
         await send_b7_capabilities(app, client)
+        await send_usage_insights_capability(app, client)
         return
 
     fails: dict = state.auth_fails
@@ -2054,6 +2301,7 @@ async def handle_auth(app: web.Application, client: ClientRecord, msg: dict):
         await safe_send_json(client, {"t": "auth_ok"})
         # B7: Send capabilities after successful auth
         await send_b7_capabilities(app, client)
+        await send_usage_insights_capability(app, client)
         await send_log_tail_catalog(app, client)  # B9
         await send_file_pull_catalog(app, client)  # B8
         await send_event_rules_catalog(app, client)  # B11
@@ -2161,7 +2409,7 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
         await safe_send_json(client, {"t": "pong"})
     elif t == "prev_window":
         # B6-Lite: fixed Previous window action, unicast fixed result
-        await handle_prev_window(ctl, client, msg)
+        await handle_prev_window(app, ctl, client, msg)
     elif t == "send_text":
         # B7: Unicode text injection without Enter
         await handle_send_text(app, client, msg)
@@ -2177,6 +2425,10 @@ async def handle_text_message(app: web.Application, client: ClientRecord, raw: s
     elif t == "event_arm" and state.event_rules:
         # B11: arm/disarm a configured rule id; the only phone-controlled input
         await handle_event_arm(app, client, msg)
+    elif t == "usage_insights" and state.usage_insights:
+        await handle_usage_insights(app, client, msg)
+    elif t == "usage_insights_clear" and state.usage_insights:
+        await handle_usage_insights_clear(app, client, msg)
     else:
         await safe_send_json(client, {"t": "error", "msg": f"unknown message type: {t!r}"})
 
@@ -2268,6 +2520,7 @@ async def ws_handler(request: web.Request):
         if client.authed:
             # B7: Send capabilities when no PIN configured
             await send_b7_capabilities(app, client)
+            await send_usage_insights_capability(app, client)
             await send_log_tail_catalog(app, client)  # B9 (no-PIN is refused at startup; harmless)
             await send_file_pull_catalog(app, client)  # B8 (no-PIN is refused at startup; harmless)
             # B4: Send custom presets list when no PIN configured
@@ -2488,10 +2741,19 @@ async def on_cleanup(app: web.Application):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+    store = state.usage_insights
+    if store and store.flush_task and not store.flush_task.done():
+        store.flush_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await store.flush_task
+    await flush_usage_insights(app)
 
 
 def build_app(cfg: Config, ctl: InputController, custom_presets: list = None,
-              log_tail: dict = None, file_pull: dict = None, event_rules: dict = None) -> web.Application:
+              log_tail: dict = None, file_pull: dict = None, event_rules: dict = None,
+              usage_insights: UsageInsights = None) -> web.Application:
+    if usage_insights and not cfg.pin:
+        sys.exit("ERROR: --usage-insights requires --pin or ACCESS_PIN to be set")
     if log_tail and not cfg.pin:
         sys.exit("ERROR: --log-tail-config requires --pin or ACCESS_PIN to be set")
     if file_pull and not cfg.pin:
@@ -2512,6 +2774,7 @@ def build_app(cfg: Config, ctl: InputController, custom_presets: list = None,
     state.log_tail = log_tail or None
     state.file_pull = file_pull or None
     state.event_rules = event_rules or None
+    state.usage_insights = usage_insights
     app["state"] = state
 
     web_dir = Path(__file__).resolve().parent.parent / "web"
@@ -2564,6 +2827,8 @@ def parse_args():
                    help="B8: JSON allowlist of exact local files the phone may download on demand; requires --pin")
     p.add_argument("--event-rules-config", default=None, metavar="PATH",
                    help="B11: JSON allowlist of one-shot process/window event rules the phone may arm (Windows only); requires --pin")
+    p.add_argument("--usage-insights", default=None, metavar="PATH",
+                   help="B15: local-only aggregate usage counter file; requires --pin")
     return p.parse_args()
 
 
@@ -2653,6 +2918,14 @@ def main():
         event_rules = load_event_rules_config(args.event_rules_config, args.port)
         log.info("event rules: %d", len(event_rules["rules"]))
 
+    # B15: PIN is mandatory. State corruption disables only this optional card.
+    usage_insights = None
+    if args.usage_insights:
+        if not pin:
+            sys.exit("ERROR: --usage-insights requires --pin or ACCESS_PIN to be set")
+        usage_insights = load_usage_insights_state(args.usage_insights)
+        log.info("usage insights: %s", "enabled" if usage_insights.available else "unavailable")
+
     ntfy = args.ntfy or os.environ.get("NTFY_URL") or None
     click = args.notify_click or os.environ.get("NOTIFY_CLICK_URL") or None
     if ntfy:
@@ -2692,6 +2965,7 @@ def main():
         allow_hosts=tuple(h.strip().lower() for h in allow if h.strip()),
         presets_path=args.presets,
         clipboard_read=args.clipboard_read,
+        usage_insights_path=args.usage_insights,
     )
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -2699,7 +2973,7 @@ def main():
         log.warning("pynput unavailable - input will be a no-op; video streaming still works")
 
     ctl = InputController()
-    app = build_app(cfg, ctl, custom_presets, log_tail, file_pull, event_rules)
+    app = build_app(cfg, ctl, custom_presets, log_tail, file_pull, event_rules, usage_insights)
 
     print_banner(cfg)
 

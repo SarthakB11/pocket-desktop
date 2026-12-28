@@ -1139,6 +1139,17 @@
           Measured FPS: <span id="statFps">0</span> &middot; Last frame:
           <span id="statKb">0</span> KB
         </div>
+        <section id="usageInsights" class="hidden" aria-labelledby="usageInsightsTitle">
+          <h3 id="usageInsightsTitle">Usage (last three months)</h3>
+          <p class="stats">Counts only successful uses of optional Pocket Desktop tools on this laptop. No screen, text, file, or time data is collected.</p>
+          <div id="usageInsightsCoverage" class="stats"></div>
+          <div id="usageInsightsList" class="stats" aria-label="Usage totals"></div>
+          <div class="settings-row">
+            <button id="usageInsightsRefresh" type="button">Refresh</button>
+            <button id="usageInsightsClear" type="button">Clear usage history</button>
+          </div>
+          <div id="usageInsightsStatus" role="status" aria-live="polite" class="stats"></div>
+        </section>
         <div id="installBanner" class="stats">
           <a
             id="installApkLink"
@@ -1365,6 +1376,7 @@
             logTailReset(true);
             fileReset(true);
             evReset();
+            usageInsightsReset();
             stopWatchdog();
             clearMods();
             setStatus("disconnected");
@@ -1614,10 +1626,23 @@
             case "file_pull_result":
               filePullResult(msg);
               break;
+            case "usage_insights_capability":
+              usageInsightsAvailable();
+              break;
+            case "usage_insights_summary":
+              usageInsightsSummary(msg);
+              break;
+            case "usage_insights_result":
+              usageInsightsStatus(msg.status === "invalid_request" ? "Request failed." : "Usage insights unavailable.");
+              break;
+            case "usage_insights_clear_result":
+              usageInsightsStatus(msg.status === "ok" ? "Usage history cleared." : "Usage insights unavailable.");
+              break;
             case "auth_fail":
               logTailReset(true);
               fileReset(true);
               evReset();
+              usageInsightsReset();
               authed = false;
               authFailCount++;
               clearStoredPin();
@@ -4355,6 +4380,64 @@
           fileReset(false);
         });
         /* end B8 file pull */
+
+        /* =========================================================================
+         * B15 usage insights: manual aggregate summary only. The card receives
+         * fixed labels and counts, has no browser persistence or background work.
+         * ========================================================================= */
+        var usageInsights = document.getElementById("usageInsights");
+        var usageInsightsList = document.getElementById("usageInsightsList");
+        var usageInsightsCoverage = document.getElementById("usageInsightsCoverage");
+        var usageInsightsStatusEl = document.getElementById("usageInsightsStatus");
+
+        function usageInsightsStatus(text) {
+          usageInsightsStatusEl.textContent = text;
+        }
+
+        function usageInsightsReset() {
+          usageInsights.classList.add("hidden");
+          usageInsightsList.textContent = "";
+          usageInsightsCoverage.textContent = "";
+          usageInsightsStatus("");
+        }
+
+        function usageInsightsAvailable() {
+          usageInsights.classList.remove("hidden");
+          usageInsightsList.textContent = "Refresh to view local usage totals.";
+          usageInsightsCoverage.textContent = "";
+          usageInsightsStatus("");
+        }
+
+        function usageInsightsSummary(msg) {
+          usageInsightsList.textContent = "";
+          if (msg.status !== "ok" || !Array.isArray(msg.items)) {
+            usageInsightsCoverage.textContent = "";
+            usageInsightsStatus("Usage insights unavailable.");
+            return;
+          }
+          usageInsightsCoverage.textContent = typeof msg.coverage === "string" ? msg.coverage : "";
+          msg.items.forEach(function (item) {
+            if (!item || typeof item.label !== "string" || typeof item.count !== "number" || item.count <= 0) return;
+            var row = document.createElement("div");
+            row.textContent = item.label + ": " + Math.floor(item.count);
+            usageInsightsList.appendChild(row);
+          });
+          if (!usageInsightsList.children.length) {
+            usageInsightsList.textContent = "No successful optional tool uses yet.";
+          }
+          usageInsightsStatus("");
+        }
+
+        document.getElementById("usageInsightsRefresh").addEventListener("click", function () {
+          usageInsightsStatus("Loading…");
+          sendJSON({ t: "usage_insights" });
+        });
+        document.getElementById("usageInsightsClear").addEventListener("click", function () {
+          if (!confirm("Clear local usage history?")) return;
+          usageInsightsStatus("Clearing…");
+          sendJSON({ t: "usage_insights_clear" });
+        });
+        /* end B15 usage insights */
 
         /* =========================================================================
          * Boot
